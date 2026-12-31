@@ -1,124 +1,114 @@
 /// Dedicated poller thread for the reactor.
 ///
-/// The poller thread owns the `Reactor`. The owner thread talks to it through two shared
-/// channels of `Portable` messages: `Cmd` (park a task on an fd, or stop) and wake-ups (task ids
-/// whose fd became ready). The owner drains wake-ups and calls `GreenRuntime.wake`.
+/// The poller owns the `Reactor`. Green tasks that return `Step.Park { fd, writable }` cause the
+/// scheduler to push a `ParkReq` into its park channel. The poller drains those requests, waits on
+/// `std.sys.Poll`, and wakes ready tasks through a type-erased `Waker`, which re-enqueues the task
+/// id into the scheduler's ready queue.
 ///
-/// Registrations are sent as commands, so the owner never touches the poller directly.
+/// Descriptors are registered by raw fd number; the reactor never owns or closes them.
 namespace green.reactor
-
-/// Commands from the owner to the poller thread.
-@derive(Copy)
-pub enum Cmd {
-    Park { fd: i32, task: u64, writable: bool },
-    Stop,
-}
 
 pub struct PollerArg {
     pub reactor: Reactor,
-    pub cmds: std.sync.Shared<std.sync.Channel<Cmd>>,
-    pub wakes: std.sync.Shared<std.sync.Channel<u64>>,
+    pub parks: std.sync.Shared<std.sync.Channel<green.ParkReq>>,
+    pub waker: green.Waker,
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
-priv fn release_cmds(move s: std.sync.Shared<std.sync.Channel<Cmd>>) {
+priv fn release_parks(move s: std.sync.Shared<std.sync.Channel<green.ParkReq>>) {
     std.sync.Shared.release_with(move s, { move ch => std.sync.Channel.release(move ch) })
 }
 
-priv fn release_ids(move s: std.sync.Shared<std.sync.Channel<u64>>) {
-    std.sync.Shared.release_with(move s, { move ch => std.sync.Channel.release(move ch) })
+priv fn release_stop(move s: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_with(move s, { move a => let _ = std.sync.Atomic.into_inner(move a) })
 }
 
-/// Poller loop: applies pending commands, then waits up to 5 ms for readiness.
+/// Poller loop: applies pending park requests, then waits up to 5 ms for readiness.
 priv fn poller_loop(move a: PollerArg) -> u64 needs { std.sys.Poll } {
     let r = a.reactor
-    let running = true
     let served = 0
-    while running {
-        let stop = false
+    loop {
         loop {
-            let c = std.sync.Shared.with(a.cmds, { ch => ch.try_recv() })
+            let c = std.sync.Shared.with(a.parks, { ch => ch.try_recv() })
             match c {
-                .Ok(cmd) => match cmd {
-                    .Stop => stop = true,
-                    .Park { fd, task, writable } => {
-                        let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                        match try Reactor.wait(mut r, fd, interest, task) { .Ok(()) => (), .Err(_) => () }
-                    },
+                .Ok(req) => {
+                    let interest = if req.writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                    match try Reactor.wait(mut r, req.fd, interest, req.id) { .Ok(()) => (), .Err(_) => () }
                 },
                 .Err(_) => break,
             }
-            if stop { break }
         }
-        if stop {
-            running = false
-        } else {
-            let woken = match try Reactor.poll_once(mut r, .Some(5000000u64)) { .Ok(w) => w, .Err(_) => [] }
-            for id in woken {
-                std.sync.Shared.with(a.wakes, { ch => let _ = ch.try_send(id) })
-                served += 1
-            }
+        if std.sync.Shared.with(a.stop, { s => s.load(std.sync.Ordering.Acquire) }) != 0 { break }
+        let woken = match try Reactor.poll_once(mut r, .Some(5000000u64)) { .Ok(w) => w, .Err(_) => [] }
+        for id in woken {
+            a.waker.wake(id)
+            served += 1
         }
     }
     match try Reactor.close(mut r) { .Ok(()) => (), .Err(_) => () }
-    release_cmds(move a.cmds)
-    release_ids(move a.wakes)
+    release_parks(move a.parks)
+    a.waker.release()
+    release_stop(move a.stop)
     served
 }
 
-/// Handle to a running poller thread.
+/// Handle to a running poller thread bound to one scheduler.
 pub linear struct PollerThread {
-    priv cmds: std.sync.Shared<std.sync.Channel<Cmd>>,
-    priv wakes: std.sync.Shared<std.sync.Channel<u64>>,
+    priv stop: std.sync.Shared<std.sync.Atomic<u64>>,
     priv thread: Option<std.sys.Thread<u64>>,
 }
 
-/// Starts the poller thread with a fresh reactor.
-pub fn PollerThread.start() -> PollerThread needs { std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
+/// Starts the poller thread for `core`.
+pub fn PollerThread.start<T: std.Portable + ?Discard + std.Storable>(core: green.Core<T>) -> PollerThread needs { std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
     let reactor = Reactor.open()?
-    let cmds = std.sync.Shared.new(std.sync.Channel<Cmd>.unbounded())
-    let wakes = std.sync.Shared.new(std.sync.Channel<u64>.unbounded())
-    let arg = PollerArg { reactor: reactor, cmds: std.sync.Shared.share(cmds), wakes: std.sync.Shared.share(wakes) }
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let arg = PollerArg {
+        reactor: reactor,
+        parks: std.sync.Shared.share(core.parks),
+        waker: core.waker(),
+        stop: std.sync.Shared.share(stop),
+    }
     match std.sys.Thread.spawn(move arg, poller_loop) {
-        .Ok(t) => PollerThread { cmds: cmds, wakes: wakes, thread: .Some(move t) },
+        .Ok(t) => PollerThread { stop: stop, thread: .Some(move t) },
         .Err(e) => {
             match try Reactor.close(mut e.arg.reactor) { .Ok(()) => (), .Err(_) => () }
-            release_cmds(move e.arg.cmds)
-            release_ids(move e.arg.wakes)
-            release_cmds(move cmds)
-            release_ids(move wakes)
+            release_parks(move e.arg.parks)
+            e.arg.waker.release()
+            release_stop(move e.arg.stop)
+            release_stop(move stop)
             fail std.sys.IoError { kind: .Other { code: 0 }, path: "poller thread spawn failed" }
         },
     }
 }
 
-/// Asks the poller thread to park `task` on `fd`.
-pub fn PollerThread.park(p: PollerThread, fd: i32, task: u64, writable: bool) {
-    let cmd = Cmd.Park { fd: fd, task: task, writable: writable }
-    std.sync.Shared.with(p.cmds, { ch => let _ = ch.try_send(cmd) })
-}
-
-/// Takes every wake-up the poller thread has reported so far.
-pub fn PollerThread.drain_wakes(p: PollerThread) -> Vec<u64> {
-    let out: Vec<u64> = []
-    loop {
-        let v = std.sync.Shared.with(p.wakes, { ch => ch.try_recv() })
-        match v {
-            .Ok(id) => out.push(id),
-            .Err(_) => break,
-        }
-    }
-    out
-}
-
 /// Stops and joins the poller thread. Returns how many wake-ups it served.
 pub fn PollerThread.stop(move p: PollerThread) -> u64 {
-    let PollerThread { cmds, wakes, thread } = move p
-    std.sync.Shared.with(cmds, { ch => let _ = ch.try_send(.Stop) })
+    let PollerThread { stop, thread } = move p
+    std.sync.Shared.with(stop, { s => s.store(1, std.sync.Ordering.Release) })
     let served = match move thread {
         .Some(t) => std.sys.Thread.join(move t),
         .None => 0,
     }
-    release_cmds(move cmds)
-    release_ids(move wakes)
+    release_stop(move stop)
     served
+}
+
+/// Runs green tasks on `width` workers with a reactor poller thread that wakes tasks parked on fds.
+pub fn run_green_io<T: green.GreenTask + std.Portable + ?Discard + std.Storable>(width: u64, move initial: Vec<T>) -> green.Report<T> needs { std.tasks.Tasks, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
+    let w = if width == 0 { 1 } else { width }
+    let core = green.start_core(move initial)
+    let poller = match try PollerThread.start(core) {
+        .Ok(p) => p,
+        .Err(e) => {
+            green.release_core(move core)
+            fail e
+        },
+    }
+    scope {
+        std.tasks.for_n_unordered(w, w) { i =>
+            green.worker_loop(green.share_core(core), i)
+        }
+    }
+    let _ = PollerThread.stop(move poller)
+    green.finish_core(move core)
 }
