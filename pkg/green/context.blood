@@ -98,7 +98,8 @@ pub layer WithThread: std.Log needs { std.Log } {
 /// `date-time | worker N | thread TID | message`
 ///
 /// The thread id is read here, when the entry is formatted; the worker
-/// index comes from the event's `worker` field. The event is forwarded downstream with the
+/// index comes from the event's `worker` field. Records without that field render as `worker main`.
+/// The event is forwarded downstream with the
 /// `os_thread` field added, so a sink stacked below also records it.
 /// Wraps `needs { std.Log }` so it can be stacked with other sinks such as `log.File(...)`,
 /// `log.Stderr(...)`, `log.Ring(...)`, or `log.Filter(...)` in a `provide` block.
@@ -120,7 +121,7 @@ pub layer LineLog: std.Log needs { std.Log, std.sys.Stdio, std.sys.Clock } {
                 _ => (),
             }
         }
-        let w_str = if has_worker { "worker ${worker}" } else { "worker -" }
+        let w_str = if has_worker { "worker ${worker}" } else { "worker main" }
         let line = "${ts} | ${w_str} | thread ${os_tid} | ${msg}\n"
         match try std.sys.Stdio.write_out(line) { .Ok(()) => (), .Err(_) => () }
         std.Log.emit(level, target, ctx, msg, with_thread_field(fields, os_tid))
@@ -140,67 +141,3 @@ pub layer LineLog: std.Log needs { std.Log, std.sys.Stdio, std.sys.Clock } {
 /// To use another sink, do not use this bundle; provide the pieces you want instead, e.g.
 /// `std.tasks.PoolTasks, std.Log.Null, log.File(...), green.WithThread`.
 pub layer Console = { std.tasks.PoolTasks, std.Log.Null, LineLog }
-
-/// Formats a millisecond duration as `X.XXX` seconds (e.g. `2701` -> `"2.701"`, `5` -> `"0.005"`).
-pub fn format_elapsed_ms(ms: u64) -> str {
-    let secs = ms / 1000u64
-    let rem = ms % 1000u64
-    let pad = if rem < 10u64 { "00" } else if rem < 100u64 { "0" } else { "" }
-    "${secs}.${pad}${rem}"
-}
-
-/// Emits a `std.Log` info event from outside a worker (e.g. `main`) carrying `elapsed_ms`
-/// since monotonic `start_ns`. Thread id is read by the active `std.Log` layer at emit time.
-pub fn log_after(start_ns: u64, msg: str) needs { std.sys.Clock, std.Log } {
-    let now = std.sys.Clock.now()
-    let elapsed_ms = if now >= start_ns { (now - start_ns) / 1000000u64 } else { 0u64 }
-    std.Log.info(msg, [.Uint("elapsed_ms", elapsed_ms)])
-}
-
-/// `std.Log` layer that formats each event immediately on the calling OS thread as:
-/// `<msg> (on worker N, thread TID) after X.XXXs` (or `(on main, thread TID)` when no `worker`
-/// field is present). The OS thread handle is read here at emit time and never stored.
-pub layer ThreadElapsedLog: std.Log needs { std.Log, std.sys.Stdio } {
-    @inline
-    fn enabled(level: std.log.Level, target: str) -> bool {
-        let _ = level
-        let _ = target
-        true
-    }
-    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let os_tid = current_os_thread()
-        let worker: u64 = 0
-        let has_worker = false
-        let elapsed_ms: u64 = 0
-        let has_elapsed = false
-        for f in fields {
-            match f {
-                .Uint(key, value) => {
-                    if key == "worker" { worker = value; has_worker = true }
-                    else if key == "elapsed_ms" { elapsed_ms = value; has_elapsed = true }
-                },
-                _ => (),
-            }
-        }
-        let who = if has_worker { "worker ${worker}, thread ${os_tid}" } else { "main, thread ${os_tid}" }
-        let line = if has_elapsed {
-            "${msg} (on ${who}) after ${format_elapsed_ms(elapsed_ms)}s\n"
-        } else {
-            "${msg} (on ${who})\n"
-        }
-        match try std.sys.Stdio.write_out(line) { .Ok(()) => (), .Err(_) => () }
-        std.Log.emit(level, target, ctx, msg, with_thread_field(fields, os_tid))
-    }
-    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let tid = current_os_thread()
-        std.Log.begin_span(level, target, parent, name, with_thread_field(fields, tid))
-    }
-    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        let tid = current_os_thread()
-        std.Log.end_span(move open, status, with_thread_field(fields, tid))
-    }
-}
-
-/// Convenience bundle matching Kotlin's `<msg> (on <thread>) after X.XXXs` output format:
-/// OS thread pool + `ThreadElapsedLog` over `std.Log.Null`.
-pub layer KotlinConsole = { std.tasks.PoolTasks, std.Log.Null, ThreadElapsedLog }

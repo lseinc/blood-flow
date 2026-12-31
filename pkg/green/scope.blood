@@ -11,7 +11,7 @@
 ///
 /// Silent by default: the runtime never logs on its own. User task bodies receive `Cx` and
 /// `ScopeLog`; records queued into `ScopeLog` are drained through `std.Log` live on the
-/// executing worker thread so `WithThread` / `ThreadElapsedLog` reads the OS thread handle
+/// executing worker thread so `LineLog` / `WithThread` reads the OS thread handle
 /// at emit time (never stored in `Cx` or records).
 namespace green
 
@@ -38,19 +38,19 @@ pub struct ScopeLogRecord {
     pub id: u64,
     pub worker: u64,
     pub step: u64,
-    pub has_start: bool,
-    pub start_ns: u64,
     pub msg: str,
 }
 
 /// User-facing logger handle passed to `Scope` task bodies.
 pub struct ScopeLog {
     pub ch: std.sync.Shared<std.sync.Mutex<std.sync.Channel<ScopeLogRecord>>>,
+    /// Monotonic clock reading in nanoseconds at the start of the current task step.
+    pub now_ns: u64,
 }
 
 /// Creates a new `ScopeLog` queue.
 pub fn ScopeLog.new() -> ScopeLog {
-    ScopeLog { ch: std.sync.Shared.new_mutex(std.sync.Channel<ScopeLogRecord>.unbounded()) }
+    ScopeLog { ch: std.sync.Shared.new_mutex(std.sync.Channel<ScopeLogRecord>.unbounded()), now_ns: 0u64 }
 }
 
 /// Releases a `ScopeLog` handle.
@@ -64,29 +64,13 @@ pub fn ScopeLog.info(log: ScopeLog, cx: Cx, msg: str) {
         id: cx.id,
         worker: cx.worker,
         step: cx.step,
-        has_start: false,
-        start_ns: 0u64,
-        msg: msg.clone(),
-    }
-    std.sync.Shared.with_mutex(log.ch, { mut c => let _ = c.try_send(move rec) })
-}
-
-/// Queues an info log entry carrying `cx` and `start_ns` so `ThreadElapsedLog` formats
-/// `"<msg> (on worker N, thread TID) after X.XXXs"`.
-pub fn ScopeLog.info_after(log: ScopeLog, cx: Cx, start_ns: u64, msg: str) {
-    let rec = ScopeLogRecord {
-        id: cx.id,
-        worker: cx.worker,
-        step: cx.step,
-        has_start: true,
-        start_ns: start_ns,
         msg: msg.clone(),
     }
     std.sync.Shared.with_mutex(log.ch, { mut c => let _ = c.try_send(move rec) })
 }
 
 /// Drains pending user log records through `std.Log` on the calling OS thread.
-pub fn ScopeLog.drain(log: ScopeLog) needs { std.Log, std.sys.Clock } {
+pub fn ScopeLog.drain(log: ScopeLog) needs { std.Log } {
     loop {
         let got = std.sync.Shared.with_mutex(log.ch, { mut c =>
             match c.try_recv() {
@@ -97,34 +81,17 @@ pub fn ScopeLog.drain(log: ScopeLog) needs { std.Log, std.sys.Clock } {
         match move got {
             .None => break,
             .Some(r) => {
-                if r.has_start {
-                    let now = std.sys.Clock.now()
-                    let elapsed_ms = if now >= r.start_ns { (now - r.start_ns) / 1000000u64 } else { 0u64 }
-                    std.Log.emit(
-                        std.log.Level.Info,
-                        "green",
-                        Option<std.log.SpanContext>.None,
-                        r.msg,
-                        [
-                            std.log.Field.Uint("task", r.id),
-                            std.log.Field.Uint("worker", r.worker),
-                            std.log.Field.Uint("step", r.step),
-                            std.log.Field.Uint("elapsed_ms", elapsed_ms),
-                        ],
-                    )
-                } else {
-                    std.Log.emit(
-                        std.log.Level.Info,
-                        "green",
-                        Option<std.log.SpanContext>.None,
-                        r.msg,
-                        [
-                            std.log.Field.Uint("task", r.id),
-                            std.log.Field.Uint("worker", r.worker),
-                            std.log.Field.Uint("step", r.step),
-                        ],
-                    )
-                }
+                std.Log.emit(
+                    std.log.Level.Info,
+                    "green",
+                    Option<std.log.SpanContext>.None,
+                    r.msg,
+                    [
+                        std.log.Field.Uint("task", r.id),
+                        std.log.Field.Uint("worker", r.worker),
+                        std.log.Field.Uint("step", r.step),
+                    ],
+                )
             },
         }
     }
@@ -265,7 +232,7 @@ pub fn Scope.join<T: std.Portable + std.Storable, B: ScopeBody<T> + std.Shareabl
             if arm == w {
                 run_timer_driver(live, timers, ready)
             } else {
-                let logs = ScopeLog { ch: std.sync.Shared.share(log_buf) }
+                let logs = ScopeLog { ch: std.sync.Shared.share(log_buf), now_ns: 0u64 }
                 loop {
                     let got = std.sync.Shared.with(ready, { ch => match try ch.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
                     match got {
@@ -287,6 +254,7 @@ pub fn Scope.join<T: std.Portable + std.Storable, B: ScopeBody<T> + std.Shareabl
                                     let (outcome, set_delayed) = if !already_delayed && init_delay > 0i64 {
                                         (DelayStep.Delay { ms: init_delay }, true)
                                     } else {
+                                        logs.now_ns = std.sys.Clock.now()
                                         (body.call(cx, cur_state, logs), already_delayed)
                                     }
                                     ScopeLog.drain(logs)
@@ -334,7 +302,7 @@ pub fn Scope.join<T: std.Portable + std.Storable, B: ScopeBody<T> + std.Shareabl
         }
     }
 
-    let final_logs = ScopeLog { ch: std.sync.Shared.share(log_buf) }
+    let final_logs = ScopeLog { ch: std.sync.Shared.share(log_buf), now_ns: 0u64 }
     ScopeLog.drain(final_logs)
     ScopeLog.release(move final_logs)
     std.sync.Shared.release_mutex_with(move log_buf, { move ch => let _ = std.sync.Channel.into_vec(move ch) })

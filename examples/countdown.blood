@@ -1,6 +1,13 @@
 /// Kotlin coroutineScope / launch / delay countdown example in blood-flow.
 namespace examples.countdown
 
+fn elapsed(start: u64, now: u64) -> str {
+    let ms = if now >= start { (now - start) / 1000000u64 } else { 0u64 }
+    let rem = ms % 1000u64
+    let pad = if rem < 10u64 { "00" } else if rem < 100u64 { "0" } else { "" }
+    "${ms / 1000u64}.${pad}${rem}s"
+}
+
 @derive(Copy)
 pub struct Item { pub i: u64, pub start: u64 }
 
@@ -10,20 +17,27 @@ pub struct Countdown {}
 impl green.ScopeBody<Item> for Countdown {
     fn call(b: Self, cx: green.Cx, item: Item, log: green.ScopeLog) -> green.DelayStep {
         let _ = b
-        log.info_after(cx, item.start, "Countdown: ${item.i}")
+        log.info(cx, "Countdown: ${item.i} after ${elapsed(item.start, log.now_ns)}")
         green.DelayStep.Done
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let start = std.sys.Clock.now()
-    provide { green.KotlinConsole } {
+    provide { green.Console } {
         let sc = green.Scope.new<Item, Countdown>(4, Countdown {})
         for i in 1u64..101u64 {
             sc.launch_after(3000i64 - (i.to_i64() * 300i64), Item { i: i, start: start })
         }
         sc.join()
-        green.log_after(start, "Liftoff!")
+        std.Log.info("Liftoff! after ${elapsed(start, std.sys.Clock.now())}", [])
     }
     0
+}
+
+test "elapsed formats seconds with three fractional digits" {
+    assert elapsed(0u64, 0u64) == "0.000s"
+    assert elapsed(0u64, 5000000u64) == "0.005s"
+    assert elapsed(1000000u64, 43000000u64) == "0.042s"
+    assert elapsed(0u64, 2701000000u64) == "2.701s"
 }

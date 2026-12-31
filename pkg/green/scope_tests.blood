@@ -130,9 +130,42 @@ test "multi-step Scope.launch supports green.delay and silent-by-default runtime
     assert count == 0u64
 }
 
-test "format_elapsed_ms pads milliseconds to three digits" {
-    assert format_elapsed_ms(0u64) == "0.000"
-    assert format_elapsed_ms(5u64) == "0.005"
-    assert format_elapsed_ms(42u64) == "0.042"
-    assert format_elapsed_ms(2701u64) == "2.701"
+@derive(Copy)
+pub struct TimedBody {}
+
+impl ScopeBody<u64> for TimedBody {
+    fn call(b: Self, cx: Cx, start: u64, log: ScopeLog) -> DelayStep {
+        let _ = b
+        let ms = (log.now_ns - start) / 1000000u64
+        if ms >= 20u64 {
+            log.info(cx, "Countdown: ${cx.id + 1u64}")
+        } else {
+            log.info(cx, "early")
+        }
+        DelayStep.Done
+    }
+}
+
+test "LineLog renders scope tasks and records without a worker" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        Console,
+    } {
+        let start = std.sys.Clock.now()
+        let sc = Scope.new<u64, TimedBody>(2, TimedBody {})
+        sc.launch_after(30i64, start)
+        sc.join()
+        std.Log.info("Liftoff! after 0.030s", [])
+
+        let out = match try std.sys.Stdio.CaptureControl.stdout_text() {
+            .Ok(v) => v,
+            .Err(_) => "",
+        }
+        let tid = std.perf.thread_id()
+        assert out.contains("| Countdown: 1\n")
+        assert out.contains("| worker 0 |") || out.contains("| worker 1 |")
+        assert out.contains("| worker main | thread ${tid} | Liftoff! after 0.030s\n")
+        assert !out.contains("| early\n")
+    }
 }

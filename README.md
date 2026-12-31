@@ -48,7 +48,7 @@ Note: stock Blood 0.0.28 rejects fn-pointer Flow pipelines with `no impl of Shar
 workspace.blood                 members: pkg/**, examples
 pkg/green/
   package.blood                 package "green"
-  context.blood                 Cx, Cx.log_*, WithThread, LineLog, ThreadElapsedLog, Console, KotlinConsole
+  context.blood                 Cx, Cx.log_*, WithThread, LineLog, Console
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
   scope.blood                   Scope, ScopeBody, ScopeLog, DelayStep, non-blocking delay
@@ -102,15 +102,17 @@ Build and run the Kotlin-style 100-task countdown demo (non-blocking `Scope` + `
 
 Launches 100 green tasks on a 4-worker pool with `delay(3000 - i * 300)` ms (`i >= 10` clamp to 0
 and complete immediately; tasks `9..1` wake at 0.3s..2.7s in reverse order without blocking any OS
-worker thread), then logs `Liftoff!` from `main` under `green.KotlinConsole`:
+worker thread), then logs `Liftoff!` through `std.Log` from `main` under `green.Console`.
+`green.LineLog` supplies the date-time, worker, and thread id; the example appends the elapsed
+time to each message. `ScopeLog.now_ns` gives each task step its monotonic start time.
 
 ```
-Countdown: 10 (on worker 0, thread 139886084421248) after 0.000s
+2026-12-31T16:29:30.880820283Z | worker 0 | thread 140576932427392 | Countdown: 11 after 0.000s
 ...
-Countdown: 9 (on worker 3, thread 139886095903104) after 0.300s
+2026-12-31T16:29:31.181022976Z | worker 1 | thread 140576922920576 | Countdown: 9 after 0.300s
 ...
-Countdown: 1 (on worker 3, thread 139886095903104) after 2.700s
-Liftoff! (on main, thread 139886095903104) after 2.702s
+2026-12-31T16:29:33.580936308Z | worker 1 | thread 140576922920576 | Countdown: 1 after 2.700s
+2026-12-31T16:29:33.582973562Z | worker main | thread 140576944429440 | Liftoff! after 2.702s
 ```
 
 Build and run the 100-item green-thread tracing demo:
@@ -222,7 +224,8 @@ never stored, they are read when a log entry is created.
 `green.LineLog` is a `std.Log` layer (`needs { std.Log, std.sys.Stdio, std.sys.Clock }`) that
 formats each event on the calling thread as `date-time | worker N | thread TID | message` and
 forwards it to the underlying `std.Log` layer. It takes the worker index from the event's `worker`
-field and reads the thread id itself while formatting the line. It also
+field and reads the thread id itself while formatting the line. Records without a `worker` field,
+such as those logged directly from `main`, are rendered with `worker main`. It also
 adds `.Uint("os_thread", tid)` to the forwarded event.
 
 `green.WithThread` is a small `std.Log` layer (`needs { std.Log }`) that does only that:
