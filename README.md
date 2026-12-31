@@ -84,7 +84,7 @@ A summary at the end shows total steps, migrations across workers, and per-worke
 `main` provides one bundle plus the task layer:
 
 ```blood
-let port = green.StatePort.new<Item>(4)
+let port = green.StatePort.new<Item>()
 let report = provide { green.Console, ProcessItems(port) } {
     green.run_service<Item>(4, move tasks, port)
 }
@@ -105,6 +105,9 @@ green.StatePort.release<Item>(move port)
   `not_built_yet: service`, so nothing non-generic can hand the port or the state to the layer.
   The layer also borrows the port while it is provided, so the runtime cannot take and release it
   inside the run ("cannot mutate or move `port` while a view of it is still live").
+- Create the port with `green.StatePort.new<T>()`, without a size. Each `run_service` call sizes
+  it to its own `pool_size` and clears it when the run ends. A port can be reused by sequential
+  runs; if a second run starts on a port that is still in use, that run traps.
 - To override logging, provide the pieces instead of `Console`, as in the file example below.
 
 Thread ids appear only in the log lines, where they are read at the moment each line is written.

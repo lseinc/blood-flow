@@ -77,7 +77,7 @@ fn tallies(n: u64) -> Vec<Tally> {
 
 test "run_service logs immediately from workers with cx fields" {
     let events = std.sync.Shared.new_mutex(Vec<CapturedEvent>.new())
-    let port = StatePort.new<Tally>(4)
+    let port = StatePort.new<Tally>()
     let r = provide {
         std.tasks.PoolTasks,
         std.Log.Null,
@@ -123,7 +123,7 @@ test "run_service logs immediately from workers with cx fields" {
 }
 
 test "run_service with std.Log.Null returns final task states" {
-    let port = StatePort.new<Tally>(2)
+    let port = StatePort.new<Tally>()
     let r = provide {
         std.tasks.PoolTasks,
         std.Log.Null,
@@ -155,7 +155,7 @@ layer Spawner(port: StatePort<Tally>): TaskStep {
 }
 
 test "a step can spawn a new task that owns its own state" {
-    let port = StatePort.new<Tally>(2)
+    let port = StatePort.new<Tally>()
     let r = provide {
         std.tasks.PoolTasks,
         Spawner(port),
@@ -175,7 +175,7 @@ test "a step can spawn a new task that owns its own state" {
 }
 
 test "run_service with no tasks returns an empty report" {
-    let port = StatePort.new<Tally>(2)
+    let port = StatePort.new<Tally>()
     let r = provide {
         std.tasks.PoolTasks,
         std.Log.Null,
@@ -190,7 +190,7 @@ test "run_service with no tasks returns an empty report" {
 }
 
 test "green.Console bundle wires the pool, thread ids, and LineLog" {
-    let port = StatePort.new<Tally>(3)
+    let port = StatePort.new<Tally>()
     let r = provide {
         std.sys.Stdio.Capture,
         std.sys.Clock.Live,
@@ -205,5 +205,32 @@ test "green.Console bundle wires the pool, thread ids, and LineLog" {
     let ok = true
     for s in r.states { if s.count != 2 { ok = false } }
     assert ok
+    StatePort.release<Tally>(move port)
+}
+
+test "one StatePort is resized for sequential runs with different pool sizes" {
+    let port = StatePort.new<Tally>()
+    provide {
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        Counting(port, 2),
+    } {
+        let a = run_service<Tally>(1, tallies(3), port)
+        assert a.pool_size == 1
+        assert a.states.len() == 3
+        for s in a.states { assert s.count == 2 }
+
+        let b = run_service<Tally>(5, tallies(10), port)
+        assert b.pool_size == 5
+        assert b.states.len() == 10
+        for s in b.states { assert s.count == 2 }
+
+        let c = run_service<Tally>(0, tallies(2), port)
+        assert c.pool_size == 1
+        assert c.states.len() == 2
+        for s in c.states { assert s.count == 2 }
+    }
+    let n = std.sync.Shared.with_mutex(port.slots, { mut ps => ps.workers.len() })
+    assert n == 0
     StatePort.release<Tally>(move port)
 }

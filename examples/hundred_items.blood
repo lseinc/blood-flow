@@ -35,7 +35,7 @@ layer ProcessItems(port: green.StatePort<Item>): green.TaskStep needs { std.Log 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let tasks: Vec<Item> = []
     for i in 0..100 { tasks.push(Item { item: i, value: 0 }) }
-    let port = green.StatePort.new<Item>(4)
+    let port = green.StatePort.new<Item>()
 
     let report = provide { green.Console, ProcessItems(port) } {
         green.run_service<Item>(4, move tasks, port)

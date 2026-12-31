@@ -24,12 +24,18 @@ priv struct PortSlot<T> {
     pub state: Option<T>,
 }
 
+/// Per-worker hand-off slots, sized by `run_service`, and whether a run currently owns the port.
+priv struct PortState<T> {
+    pub workers: Vec<PortSlot<T>>,
+    pub active: bool,
+}
+
 /// Hands each running task's state to the worker thread executing its step.
 ///
-/// Create one with `StatePort.new(pool_size)`, give it to the step layer and to `run_service`,
+/// Create one with `StatePort.new()`, give it to the step layer and to `run_service`,
 /// and release it with `StatePort.release` after the run.
 pub struct StatePort<T> {
-    pub slots: std.sync.Shared<std.sync.Mutex<Vec<PortSlot<T>>>>,
+    pub slots: std.sync.Shared<std.sync.Mutex<PortState<T>>>,
     pub spawned: std.sync.Shared<std.sync.Mutex<Vec<T>>>,
 }
 
@@ -50,25 +56,27 @@ priv fn drop_option<T: ?Discard + std.Storable>(move o: Option<T>) {
     }
 }
 
-/// Creates a port with one hand-off slot per worker.
-pub fn StatePort.new<T: std.Portable + ?Discard>(pool_size: u64) -> StatePort<T> {
-    let w = if pool_size == 0 { 1 } else { pool_size }
-    let slots: Vec<PortSlot<T>> = std.Vec.new_linear<PortSlot<T>>()
-    for _ in 0..w { slots.push_linear(PortSlot<T> { state: Option<T>.None }) }
+/// Creates an empty port. Each `run_service` call sizes it to the number of workers in its pool.
+pub fn StatePort.new<T: std.Portable + ?Discard>() -> StatePort<T> {
     StatePort<T> {
-        slots: std.sync.Shared.new_mutex(move slots),
+        slots: std.sync.Shared.new_mutex(PortState<T> { workers: std.Vec.new_linear<PortSlot<T>>(), active: false }),
         spawned: std.sync.Shared.new_mutex(std.Vec.new_linear<T>()),
     }
+}
+
+priv fn drop_port_slots<T: ?Discard + std.Storable>(move v: Vec<PortSlot<T>>) {
+    std.Vec.drain_with(move v, { move s =>
+        let PortSlot { state } = move s
+        drop_option(move state)
+    })
 }
 
 /// Releases a port. Any state left in it is dropped.
 pub fn StatePort.release<T: std.Portable + ?Discard + std.Storable>(move p: StatePort<T>) {
     let StatePort { slots, spawned } = move p
-    std.sync.Shared.release_mutex_with(move slots, { move v =>
-        std.Vec.drain_with(move v, { move s =>
-            let PortSlot { state } = move s
-            drop_option(move state)
-        })
+    std.sync.Shared.release_mutex_with(move slots, { move ps =>
+        let PortState { workers, active: _ } = move ps
+        drop_port_slots(move workers)
     })
     std.sync.Shared.release_mutex_with(move spawned, { move v =>
         std.Vec.drain_with(move v, { move x => drop_state(move x) })
@@ -76,21 +84,50 @@ pub fn StatePort.release<T: std.Portable + ?Discard + std.Storable>(move p: Stat
 }
 
 priv fn port_put<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, worker: u64, move s: T) {
-    std.sync.Shared.with_mutex(p.slots, { mut v =>
-        let old = std.mem.replace(mut v[worker].state, Option.Some(move s))
+    std.sync.Shared.with_mutex(p.slots, { mut ps =>
+        let old = std.mem.replace(mut ps.workers[worker].state, Option.Some(move s))
         drop_option(move old)
     })
 }
 
 priv fn port_take<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, worker: u64) -> Option<T> {
-    std.sync.Shared.with_mutex(p.slots, { mut v => std.Option.take(mut v[worker].state) })
+    std.sync.Shared.with_mutex(p.slots, { mut ps => std.Option.take(mut ps.workers[worker].state) })
 }
 
 priv fn port_len<T: std.Portable + ?Discard>(p: StatePort<T>) -> u64 {
-    std.sync.Shared.with_mutex(p.slots, { mut v => v.len() })
+    std.sync.Shared.with_mutex(p.slots, { mut ps => ps.workers.len() })
 }
 
 priv fn trap_no_state() requires false {}
+
+priv fn trap_StatePort_is_already_used_by_another_run_use_one_port_per_concurrent_run() requires false {}
+
+/// Claims the port for one run and resets it to one empty slot per worker.
+priv fn port_begin<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, workers: u64) {
+    let fresh: Vec<PortSlot<T>> = std.Vec.new_linear<PortSlot<T>>()
+    for _ in 0..workers { fresh.push_linear(PortSlot<T> { state: Option<T>.None }) }
+    let (busy, old) = std.sync.Shared.with_mutex(p.slots, { mut ps =>
+        if ps.active {
+            (true, move fresh)
+        } else {
+            ps.active = true
+            (false, std.mem.replace(mut ps.workers, move fresh))
+        }
+    })
+    drop_port_slots(move old)
+    if busy { trap_StatePort_is_already_used_by_another_run_use_one_port_per_concurrent_run() }
+    let leftovers = port_drain_spawned<T>(p)
+    std.Vec.drain_with(move leftovers, { move x => drop_state(move x) })
+}
+
+/// Clears the port's slots and makes it available for a later run.
+priv fn port_end<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>) {
+    let old = std.sync.Shared.with_mutex(p.slots, { mut ps =>
+        ps.active = false
+        std.mem.replace(mut ps.workers, std.Vec.new_linear<PortSlot<T>>())
+    })
+    drop_port_slots(move old)
+}
 
 /// Runs `f` on the state of the task running the step described by `cx`, found by `cx.worker`.
 /// Call it only from inside `TaskStep.step`, on the worker that is running that step; the state is
@@ -163,9 +200,12 @@ priv fn new_task_slot<T: ?Discard>(move state: T) -> std.sync.Shared<std.sync.Mu
 
 /// Runs one cooperative green task per value in `tasks` (task `id` is its position, later spawns
 /// follow) multiplexed onto `pool_size` worker OS threads, dispatching each step through the
-/// active `TaskStep` layer with the task's state lent through `port`.
+/// active `TaskStep` layer with the task's state lent through `port`. Sizes `port` to
+/// `pool_size` (0 means 1). A port can be reused by sequential runs; a second concurrent run on
+/// the same port traps.
 pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, move tasks: Vec<T>, port: StatePort<T>) -> ServiceReport<T> needs { std.tasks.Tasks, TaskStep } {
     let w = if pool_size == 0 { 1 } else { pool_size }
+    port_begin<T>(port, w)
     let count = tasks.len()
     let ready = std.sync.Shared.new(std.sync.Channel<u64>.unbounded())
     for i in 0..count { std.sync.Shared.with(ready, { ch => let _ = ch.try_send(i) }) }
@@ -308,6 +348,7 @@ pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, mo
         })
     })
     let states = std.sync.Channel.into_vec(move sink)
+    port_end<T>(port)
 
     std.sync.Shared.release_with(move ready, { move ch => std.sync.Channel.release(move ch) })
     std.sync.Shared.release_with(move live, { move a => let _ = std.sync.Atomic.into_inner(move a) })
