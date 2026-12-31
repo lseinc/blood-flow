@@ -1,240 +1,440 @@
-/// Cooperative green threads multiplexed onto a pool of OS threads.
+/// Real green threads: many lightweight tasks multiplexed onto a fixed pool of OS threads.
 ///
-/// A `GreenRuntime` owns a shared ready queue (`std.sync.Channel<u64>` of task ids) and a task
-/// table. `spawn` appends a task and enqueues its id. Pool threads dequeue ids and forward them
-/// to an execute queue; `drive` (called on the thread that owns the runtime) pops from the
-/// execute queue and runs one step of the task. A step that returns `.Yield` is re-enqueued.
+/// A task is a struct implementing `GreenTask`. Its fields are its continuation, so tasks are
+/// stackless state machines: `step` does a bounded amount of work and returns `Step.Yield` (run me
+/// again later), `Step.Park { fd, writable }` (run me when `fd` is ready) or `Step.Done`.
+/// Blood has no native stackful fibers, so a task cannot suspend inside nested calls.
 ///
-/// Why `drive` runs task bodies on the owner thread: Blood function pointers (`fn(u64) -> Step`)
-/// are not `Portable`/`Shareable` (see `std/copy.blood`, `std.Storable`), so a stored task body
-/// cannot be moved into or borrowed by another OS thread. Pool threads therefore multiplex the
-/// *scheduling* (which task runs next), and the owner thread runs the bodies. Blood also has no
-/// stackful fibers in native code (`std.tasks.fiber_yield` is a no-op outside the VM), so a task
-/// is an explicit state machine: its continuation is the `state: u64` passed to its step.
+/// Scheduling uses trait methods (static dispatch), not stored function pointers: Blood rejects
+/// runtime function values inside parallel callbacks (`worker_violation`), while trait methods on
+/// generic `T: GreenTask` are accepted.
+///
+/// - Ready queue: `std.sync.Channel<u64>` of task ids, shared by all workers (MPMC).
+/// - Workers: exactly `width` pool threads, started with one `std.tasks.for_n_unordered(width, width)`
+///   inside a `scope`. No per-task OS threads.
+/// - Task storage: a table of per-task slots (`Shared<Slot<T>>`), each with its own `Mutex`, so
+///   steps of different tasks run in parallel. The table itself is only locked to look up slots.
+/// - Park/wake: a parked task is not re-enqueued; the reactor (or `Handle.wake`) pushes its id back
+///   into the ready queue. A wake that arrives before the task has finished parking is remembered.
 namespace green
 
-/// Sentinel task id: tells a pool thread to exit.
-pub const STOP: u64 = 18446744073709551615u64
-
-/// What one task step decided.
+/// Outcome of one task step.
 @derive(std.Eq, std.Show, Copy)
 pub enum Step {
-    /// Task finished; it is not re-enqueued.
+    /// The task finished.
     Done,
-    /// Task yields; its continuation (same step fn, returned state) is re-enqueued.
+    /// The task yields; it is re-enqueued at the back of the ready queue.
     Yield,
-    /// Task parks until the reactor reports readiness on `fd` (see `green.reactor`).
-    Park { fd: i32 },
+    /// The task parks until `fd` is ready for reading (`writable: false`) or writing.
+    Park { fd: i32, writable: bool },
 }
 
-/// Result of one step: the decision plus the state for the next step.
-@derive(std.Eq, std.Show, Copy)
-pub struct StepResult {
-    pub outcome: Step,
-    pub state: u64,
-}
-
-/// A cooperative task: a capture-free step function and its continuation state.
+/// Scheduler information handed to a running task.
 @derive(Copy)
-pub struct Task {
+pub struct Cx {
+    /// Id of the running task.
     pub id: u64,
-    pub state: u64,
-    pub step: fn(u64) -> StepResult,
-    pub done: bool,
+    /// Index of the worker running this step.
+    pub worker: u64,
+}
+
+/// A cooperative task. Implement it on a struct whose fields hold the task's state.
+pub trait GreenTask {
+    fn step(mut s: Self, cx: Cx) -> Step;
+}
+
+/// Per-task slot: the task behind its own lock plus park bookkeeping.
+pub struct Slot<T> {
+    pub task: std.sync.Mutex<T>,
+}
+
+pub struct Ctl {
     pub parked: bool,
-    pub steps: u64,
+    pub wake_pending: bool,
+    pub done: bool,
 }
 
-/// Counters describing what the scheduler did.
-@derive(std.Eq, std.Show, Copy)
-pub struct Stats {
-    pub spawned: u64,
-    pub steps: u64,
-    pub yields: u64,
-    pub parks: u64,
-    pub completed: u64,
-    pub dispatched_by_pool: u64,
+/// A request to park a task until `fd` is ready. Sent by the scheduler to the reactor poller.
+@derive(Copy)
+pub struct ParkReq {
+    pub id: u64,
+    pub fd: i32,
+    pub writable: bool,
 }
 
-pub linear struct GreenRuntime {
-    priv width: u64,
-    priv ready: std.sync.Shared<std.sync.Channel<u64>>,
-    priv exec: std.sync.Shared<std.sync.Channel<u64>>,
-    priv tasks: Vec<Task>,
-    priv workers: Vec<std.sys.Thread<u64>>,
-    priv started: bool,
-    priv stats: Stats,
+/// Type-erased wake side of a scheduler: the ready queue plus per-task park flags.
+/// The reactor poller holds one of these, so it does not depend on the task type.
+pub struct Waker {
+    pub ready: std.sync.Shared<std.sync.Channel<u64>>,
+    pub ctls: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Mutex<Ctl>>>>>,
 }
 
-/// Creates a runtime with a pool of `width` OS threads (at least 1). Threads start on
-/// `GreenRuntime.start`.
-pub fn GreenRuntime.new(width: u64) -> GreenRuntime {
-    let w = if width == 0 { 1 } else { width }
-    GreenRuntime {
-        width: w,
-        ready: std.sync.Shared.new(std.sync.Channel<u64>.unbounded()),
-        exec: std.sync.Shared.new(std.sync.Channel<u64>.unbounded()),
-        tasks: [],
-        workers: std.Vec.new_linear<std.sys.Thread<u64>>(),
-        started: false,
-        stats: Stats { spawned: 0, steps: 0, yields: 0, parks: 0, completed: 0, dispatched_by_pool: 0 },
+/// Shared scheduler state. `Handle` is a copy of these handles that other threads can use to
+/// wake tasks or spawn new ones while the scheduler runs.
+pub struct Core<T> {
+    pub ready: std.sync.Shared<std.sync.Channel<u64>>,
+    pub table: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<Slot<T>>>>>,
+    pub live: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub steps: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub workers_used: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    /// Task ids in the order steps ran (for tests and diagnostics).
+    pub order: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    /// Tasks whose last slot handle was released.
+    pub grave: std.sync.Shared<std.sync.Mutex<Vec<T>>>,
+    pub ctls: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Mutex<Ctl>>>>>,
+    /// Park requests for the reactor poller.
+    pub parks: std.sync.Shared<std.sync.Channel<ParkReq>>,
+}
+
+/// Handle for waking parked tasks from another thread.
+pub struct Handle<T> {
+    pub core: Core<T>,
+}
+
+priv fn new_slot<T: ?Discard + std.Storable>(move task: T) -> std.sync.Shared<Slot<T>> {
+    std.sync.Shared.new(Slot<T> {
+        task: std.sync.Mutex.new(move task),
+    })
+}
+
+/// Releases a slot handle. When this was the last handle, the task is moved to the grave
+/// channel so linear tasks are never dropped implicitly.
+priv fn drop_slot<T: std.Portable + ?Discard + std.Storable>(move s: std.sync.Shared<Slot<T>>, grave: std.sync.Shared<std.sync.Mutex<Vec<T>>>) {
+    std.sync.Shared.release_with(move s, { move slot =>
+        let Slot { task } = move slot
+        grave_push(grave, std.sync.Mutex.into_inner(move task))
+    })
+}
+
+/// Looks up a slot and returns an owned shared handle to it (`.None` if out of range).
+pub fn slot_at<T: ?Discard + std.Storable>(core: Core<T>, id: u64) -> Option<std.sync.Shared<Slot<T>>> {
+    std.sync.Shared.with_mutex(core.table, { mut t =>
+        if id < t.len() { Option.Some(std.sync.Shared.share(t[id])) } else { Option<std.sync.Shared<Slot<T>>>.None }
+    })
+}
+
+priv fn ctl_at(w: Waker, id: u64) -> Option<std.sync.Shared<std.sync.Mutex<Ctl>>> {
+    std.sync.Shared.with_mutex(w.ctls, { mut t =>
+        if id < t.len() { Option.Some(std.sync.Shared.share(t[id])) } else { Option<std.sync.Shared<std.sync.Mutex<Ctl>>>.None }
+    })
+}
+
+priv fn release_ctl(move c: std.sync.Shared<std.sync.Mutex<Ctl>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+/// Marks a task parked unless a wake arrived meanwhile. Returns true if it was parked.
+priv fn mark_parked(w: Waker, id: u64) -> bool {
+    let found = ctl_at(w, id)
+    match move found {
+        .None => false,
+        .Some(c) => {
+            let parked = std.sync.Shared.with_mutex(c, { mut c =>
+                if c.wake_pending {
+                    c.wake_pending = false
+                    false
+                } else {
+                    c.parked = true
+                    true
+                }
+            })
+            release_ctl(move c)
+            parked
+        },
     }
 }
 
-pub fn GreenRuntime.width(rt: GreenRuntime) -> u64 { rt.width }
-
-pub fn GreenRuntime.stats(rt: GreenRuntime) -> Stats { rt.stats }
-
-pub fn GreenRuntime.task_count(rt: GreenRuntime) -> u64 { rt.tasks.len() }
-
-/// True when every spawned task has finished.
-pub fn GreenRuntime.all_done(rt: GreenRuntime) -> bool {
-    for t in rt.tasks {
-        if !t.done { return false }
+priv fn ctl_done(w: Waker, id: u64) -> bool {
+    let found = ctl_at(w, id)
+    match move found {
+        .None => true,
+        .Some(c) => {
+            let d = std.sync.Shared.with_mutex(c, { mut c => c.done })
+            release_ctl(move c)
+            d
+        },
     }
-    true
 }
 
-/// Enqueues a new task starting in `state`. Returns its id.
-pub fn GreenRuntime.spawn(mut rt: GreenRuntime, step: fn(u64) -> StepResult, state: u64) -> u64 {
-    let id = rt.tasks.len()
-    rt.tasks.push(Task { id: id, state: state, step: step, done: false, parked: false, steps: 0 })
-    rt.stats.spawned += 1
-    enqueue(rt.ready, id)
+priv fn ctl_set_done(w: Waker, id: u64) {
+    let found = ctl_at(w, id)
+    match move found {
+        .None => (),
+        .Some(c) => {
+            std.sync.Shared.with_mutex(c, { mut c => c.done = true })
+            release_ctl(move c)
+        },
+    }
+}
+
+pub fn Core.waker<T: ?Discard + std.Storable>(core: Core<T>) -> Waker {
+    Waker { ready: std.sync.Shared.share(core.ready), ctls: std.sync.Shared.share(core.ctls) }
+}
+
+pub fn Waker.share(w: Waker) -> Waker {
+    Waker { ready: std.sync.Shared.share(w.ready), ctls: std.sync.Shared.share(w.ctls) }
+}
+
+pub fn Waker.release(move w: Waker) {
+    std.sync.Shared.release_with(move w.ready, { move ch => std.sync.Channel.release(move ch) })
+    std.sync.Shared.release_mutex_with(move w.ctls, { move v =>
+        std.Vec.drain_with(move v, { move c => release_ctl(move c) })
+    })
+}
+
+/// Takes the next park request, if any.
+pub fn Core.next_park<T: ?Discard + std.Storable>(core: Core<T>) -> Option<ParkReq> {
+    let got = std.sync.Shared.with(core.parks, { ch => ch.try_recv() })
+    match got {
+        .Ok(p) => Option.Some(p),
+        .Err(_) => Option<ParkReq>.None,
+    }
+}
+
+/// Wakes task `id`: re-enqueues it if parked, otherwise remembers the wake if it is running.
+pub fn Waker.wake(w: Waker, id: u64) {
+    let found = ctl_at(w, id)
+    match move found {
+        .Some(c) => {
+            let enqueue = std.sync.Shared.with_mutex(c, { mut c =>
+                if c.done {
+                    false
+                } else if c.parked {
+                    c.parked = false
+                    true
+                } else {
+                    c.wake_pending = true
+                    false
+                }
+            })
+            release_ctl(move c)
+            if enqueue { std.sync.Shared.with(w.ready, { ch => let _ = ch.try_send(id) }) }
+        },
+        .None => (),
+    }
+}
+
+pub fn wake<T: ?Discard + std.Storable>(core: Core<T>, id: u64) {
+    let w = core.waker()
+    w.wake(id)
+    w.release()
+}
+
+pub fn Handle.wake<T: ?Discard + std.Storable>(h: Handle<T>, id: u64) { wake(h.core, id) }
+
+/// Spawns a task before or while the scheduler is running. Returns its id.
+pub fn Handle.spawn<T: std.Portable + ?Discard + std.Storable>(h: Handle<T>, move task: T) -> u64 {
+    spawn_task(h.core, move task)
+}
+
+pub fn spawn_task<T: std.Portable + ?Discard + std.Storable>(core: Core<T>, move task: T) -> u64 {
+    let slot = new_slot(move task)
+    let ctl = std.sync.Shared.new_mutex(Ctl { parked: false, wake_pending: false, done: false })
+    let id = std.sync.Shared.with_mutex(core.table, { mut t =>
+        let i = t.len()
+        std.Vec.push_linear(mut t, slot)
+        i
+    })
+    std.sync.Shared.with_mutex(core.ctls, { mut t => std.Vec.push_linear(mut t, ctl) })
+    let _ = std.sync.Shared.with(core.live, { a => a.fetch_add(1, std.sync.Ordering.AcqRel) })
+    std.sync.Shared.with(core.ready, { ch => let _ = ch.try_send(id) })
     id
 }
 
-/// Re-enqueues a parked or yielded task (used by the reactor when an fd is ready).
-pub fn GreenRuntime.wake(mut rt: GreenRuntime, id: u64) {
-    if id >= rt.tasks.len() { return }
-    if rt.tasks[id].done { return }
-    rt.tasks[id].parked = false
-    enqueue(rt.ready, id)
+/// Number of tasks not yet done.
+pub fn Handle.live<T: ?Discard + std.Storable>(h: Handle<T>) -> u64 {
+    std.sync.Shared.with(h.core.live, { a => a.load(std.sync.Ordering.Acquire) })
 }
 
-priv fn enqueue(ch: std.sync.Shared<std.sync.Channel<u64>>, id: u64) {
-    std.sync.Shared.with(ch, { c => let _ = c.try_send(id) })
+pub fn Handle.release<T: ?Discard + std.Storable>(move h: Handle<T>) { release_core(move h.core) }
+
+priv fn dec_live<T: ?Discard + std.Storable>(core: Core<T>) {
+    let before = std.sync.Shared.with(core.live, { a => a.fetch_add(0xFFFFFFFFFFFFFFFF, std.sync.Ordering.AcqRel) })
+    if before == 1 { std.sync.Shared.with(core.ready, { ch => std.sync.Channel.close(ch) }) }
 }
 
-pub struct WorkerArg {
-    pub ready: std.sync.Shared<std.sync.Channel<u64>>,
-    pub exec: std.sync.Shared<std.sync.Channel<u64>>,
+priv fn note_worker<T: ?Discard + std.Storable>(core: Core<T>, worker: u64) {
+    std.sync.Shared.with_mutex(core.workers_used, { mut ws =>
+        let seen = false
+        for w in ws { if w == worker { seen = true } }
+        if !seen { ws.push(worker) }
+    })
 }
 
-/// Pool thread body: moves task ids from the ready queue to the execute queue until STOP.
-priv fn worker_loop(move a: WorkerArg) -> u64 {
-    let moved = loop (n: u64 = 0) {
-        let got = std.sync.Shared.with(a.ready, { c => match try c.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
-        match got {
-            .Some(id) => {
-                if id == STOP {
-                    break n
+priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Core<T>, id: u64, worker: u64) {
+    let found = slot_at(core, id)
+    match move found {
+        .None => (),
+        .Some(slot) => {
+            let w = core.waker()
+            let skip = ctl_done(w, id)
+            if !skip {
+                note_worker(core, worker)
+                let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(Cx { id: id, worker: worker }) } })
+                let _ = std.sync.Shared.with(core.steps, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
+                std.sync.Shared.with_mutex(core.order, { mut o => o.push(id) })
+                match outcome {
+                    Step.Yield => std.sync.Shared.with(core.ready, { ch => let _ = ch.try_send(id) }),
+                    Step.Park { fd, writable } => {
+                        if mark_parked(w, id) {
+                            let req = ParkReq { id: id, fd: fd, writable: writable }
+                            std.sync.Shared.with(core.parks, { ch => let _ = ch.try_send(req) })
+                        } else {
+                            std.sync.Shared.with(core.ready, { ch => let _ = ch.try_send(id) })
+                        }
+                    },
+                    Step.Done => {
+                        ctl_set_done(w, id)
+                        dec_live(core)
+                    },
                 }
-                std.sync.Shared.with(a.exec, { c => let _ = c.try_send(id) })
-                continue(n + 1)
-            },
-            .None => break n,
-        }
-    }
-    std.sync.Shared.release_with(move a.ready, { move ch => std.sync.Channel.release(move ch) })
-    std.sync.Shared.release_with(move a.exec, { move ch => std.sync.Channel.release(move ch) })
-    moved
-}
-
-/// Starts the pool threads. Needs `std.sys.Threads`.
-pub fn GreenRuntime.start(mut rt: GreenRuntime) needs { std.sys.Threads } {
-    if rt.started { return }
-    for _ in 0..rt.width {
-        let arg = WorkerArg { ready: std.sync.Shared.share(rt.ready), exec: std.sync.Shared.share(rt.exec) }
-        match std.sys.Thread.spawn(move arg, worker_loop) {
-            .Ok(t) => rt.workers.push_linear(move t),
-            .Err(e) => {
-                std.sync.Shared.release_with(move e.arg.ready, { move ch => std.sync.Channel.release(move ch) })
-                std.sync.Shared.release_with(move e.arg.exec, { move ch => std.sync.Channel.release(move ch) })
-            },
-        }
-    }
-    rt.started = true
-}
-
-/// Runs one runnable task step, if any is queued. Returns false when nothing was runnable.
-pub fn GreenRuntime.run_one(mut rt: GreenRuntime) -> bool {
-    let next = if rt.started {
-        std.sync.Shared.with(rt.exec, { c => c.try_recv() })
-    } else {
-        std.sync.Shared.with(rt.ready, { c => c.try_recv() })
-    }
-    let id = match next {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
-    if id == STOP { return false }
-    if rt.started { rt.stats.dispatched_by_pool += 1 }
-    run_task(mut rt, id)
-    true
-}
-
-priv fn run_task(mut rt: GreenRuntime, id: u64) {
-    if id >= rt.tasks.len() { return }
-    if rt.tasks[id].done || rt.tasks[id].parked { return }
-    let f = rt.tasks[id].step
-    let res = f(rt.tasks[id].state)
-    rt.stats.steps += 1
-    match res.outcome {
-        .Done => {
-            rt.tasks[id].state = res.state
-            rt.tasks[id].done = true
-            rt.tasks[id].steps += 1
-            rt.stats.completed += 1
-        },
-        .Yield => {
-            rt.tasks[id].state = res.state
-            rt.tasks[id].steps += 1
-            rt.stats.yields += 1
-            enqueue(rt.ready, id)
-        },
-        .Park { fd: _ } => {
-            rt.tasks[id].state = res.state
-            rt.tasks[id].parked = true
-            rt.tasks[id].steps += 1
-            rt.stats.parks += 1
+            }
+            w.release()
+            drop_slot(move slot, core.grave)
         },
     }
 }
 
-/// Drives runnable tasks until none are runnable (all done or parked). When the pool is
-/// started, waits briefly for pool threads to forward ids before deciding the queue is empty.
-/// Returns the number of steps executed.
-pub fn GreenRuntime.drive(mut rt: GreenRuntime) -> u64 needs { std.sys.Clock } {
-    let steps = loop (n: u64 = 0, idle: u64 = 0) {
-        if run_one(mut rt) {
-            continue(n + 1, 0)
+/// Worker loop: take ids from the ready queue until it closes.
+pub fn worker_loop<T: GreenTask + std.Portable + ?Discard + std.Storable>(move core: Core<T>, worker: u64) {
+    loop {
+        let got = std.sync.Shared.with(core.ready, { ch => match try ch.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
+        match got {
+            .None => break,
+            .Some(id) => run_one(core, id, worker),
         }
-        if rt.started && idle < 50 && !all_settled(rt) {
-            std.time.sleep(std.time.millis(1))
-            continue(n, idle + 1)
-        }
-        break n
     }
-    steps
+    release_core(move core)
 }
 
-priv fn all_settled(rt: GreenRuntime) -> bool {
-    for t in rt.tasks {
-        if !t.done && !t.parked { return false }
-    }
-    true
-}
-
-/// Stops pool threads and releases channels. Consumes the runtime.
-pub fn GreenRuntime.shutdown(move rt: GreenRuntime) {
-    let GreenRuntime { ready, exec, workers, started, width, .. } = move rt
-    if started {
-        for _ in 0..width {
-            enqueue(ready, STOP)
-        }
-    }
-    std.Vec.drain_with(move workers, { move t => let _ = std.sys.Thread.join(move t) })
+pub fn release_core<T: ?Discard + std.Storable>(move core: Core<T>) {
+    let Core { ready, table, live, steps, workers_used, order, grave, ctls, parks } = move core
+    std.sync.Shared.release_mutex_with(move ctls, { move v =>
+        std.Vec.drain_with(move v, { move c => release_ctl(move c) })
+    })
+    std.sync.Shared.release_with(move parks, { move ch => std.sync.Channel.release(move ch) })
+    std.sync.Shared.release_mutex(move order)
     std.sync.Shared.release_with(move ready, { move ch => std.sync.Channel.release(move ch) })
-    std.sync.Shared.release_with(move exec, { move ch => std.sync.Channel.release(move ch) })
+    std.sync.Shared.release_mutex_with(move table, { move v =>
+        std.Vec.drain_with(move v, { move s => drop_slot(move s, grave) })
+    })
+    std.sync.Shared.release_mutex_with(move grave, { move g =>
+        std.Vec.drain_with(move g, { move t => consume_task(move t) })
+    })
+    std.sync.Shared.release_with(move live, { move a => let _ = std.sync.Atomic.into_inner(move a) })
+    std.sync.Shared.release_with(move steps, { move a => let _ = std.sync.Atomic.into_inner(move a) })
+    std.sync.Shared.release_mutex(move workers_used)
+}
+
+pub fn share_core<T: ?Discard + std.Storable>(core: Core<T>) -> Core<T> {
+    Core<T> {
+        ready: std.sync.Shared.share(core.ready),
+        table: std.sync.Shared.share(core.table),
+        live: std.sync.Shared.share(core.live),
+        steps: std.sync.Shared.share(core.steps),
+        workers_used: std.sync.Shared.share(core.workers_used),
+        order: std.sync.Shared.share(core.order),
+        grave: std.sync.Shared.share(core.grave),
+        ctls: std.sync.Shared.share(core.ctls),
+        parks: std.sync.Shared.share(core.parks),
+    }
+}
+
+/// Result of a scheduler run: the finished tasks (in spawn order) and scheduler statistics.
+pub struct Report<T> {
+    pub tasks: Vec<T>,
+    /// Number of worker threads that ran at least one step.
+    pub workers_used: u64,
+    pub steps: u64,
+    /// Task ids in the order their steps ran.
+    pub order: Vec<u64>,
+}
+
+/// Creates the shared core and loads `initial` tasks.
+pub fn start_core<T: std.Portable + ?Discard + std.Storable>(move initial: Vec<T>) -> Core<T> {
+    let table: Vec<std.sync.Shared<Slot<T>>> = std.Vec.new_linear<std.sync.Shared<Slot<T>>>()
+    let n = initial.len()
+    let rev: Vec<T> = std.Vec.new_linear<T>()
+    loop {
+        match try std.Vec.pop_linear(mut initial) {
+            .Ok(t) => rev.push_linear(move t),
+            .Err(_) => break,
+        }
+    }
+    loop {
+        match try std.Vec.pop_linear(mut rev) {
+            .Ok(t) => table.push_linear(new_slot(move t)),
+            .Err(_) => break,
+        }
+    }
+    match std.Vec.into_empty(move initial) { .Ok(_) => (), .Err { error } => std.Vec.drain_with(move error, { move t => consume_task(move t) }) }
+    match std.Vec.into_empty(move rev) { .Ok(_) => (), .Err { error } => std.Vec.drain_with(move error, { move t => consume_task(move t) }) }
+    let ctls: Vec<std.sync.Shared<std.sync.Mutex<Ctl>>> = std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<Ctl>>>()
+    for _ in 0..n {
+        std.Vec.push_linear(mut ctls, std.sync.Shared.new_mutex(Ctl { parked: false, wake_pending: false, done: false }))
+    }
+    let ready = std.sync.Channel<u64>.unbounded()
+    for i in 0..n { let _ = ready.try_send(i) }
+    if n == 0 { std.sync.Channel.close(ready) }
+    Core<T> {
+        ready: std.sync.Shared.new(ready),
+        table: std.sync.Shared.new_mutex(move table),
+        live: std.sync.Shared.new(std.sync.Atomic.new(n)),
+        steps: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        workers_used: std.sync.Shared.new_mutex([]),
+        order: std.sync.Shared.new_mutex([]),
+        grave: std.sync.Shared.new_mutex(std.Vec.new_linear<T>()),
+        ctls: std.sync.Shared.new_mutex(move ctls),
+        parks: std.sync.Shared.new(std.sync.Channel<ParkReq>.unbounded()),
+    }
+}
+
+priv fn grave_push<T: std.Storable + std.Portable + ?Discard>(grave: std.sync.Shared<std.sync.Mutex<Vec<T>>>, move t: T) {
+    std.sync.Shared.with_mutex(grave, { mut g => std.Vec.push_linear(mut g, move t) })
+}
+
+/// Consumes a task value the scheduler no longer needs (only abandoned tasks).
+priv fn consume_task<T: ?Discard + std.Storable>(move t: T) {
+    let sink = std.sync.Channel<T>.unbounded()
+    match sink.try_send(move t) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => consume_task(move item),
+        .Err(.Closed { item }) => consume_task(move item),
+    }
+    std.Vec.drain_with(std.sync.Channel.into_vec(move sink), { move x => consume_task(move x) })
+}
+
+/// Extracts finished tasks from the table, in id order.
+pub fn finish_core<T: ?Discard + std.Storable>(move core: Core<T>) -> Report<T> {
+    let steps = std.sync.Shared.with(core.steps, { a => a.load(std.sync.Ordering.Acquire) })
+    let used = std.sync.Shared.with_mutex(core.workers_used, { mut ws => ws.len() })
+    let order = std.sync.Shared.with_mutex(core.order, { mut o => o.clone() })
+    let taken = std.sync.Shared.with_mutex(core.table, { mut t => std.mem.take(mut t) })
+    let sink = std.sync.Channel<T>.unbounded()
+    std.Vec.drain_with(move taken, { move s =>
+        std.sync.Shared.release_with(move s, { move slot =>
+            let Slot { task } = move slot
+            match sink.try_send(std.sync.Mutex.into_inner(move task)) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => consume_task(move item),
+                .Err(.Closed { item }) => consume_task(move item),
+            }
+        })
+    })
+    let out = std.sync.Channel.into_vec(move sink)
+    release_core(move core)
+    Report<T> { tasks: out, workers_used: used, steps: steps, order: order }
+}
+
+/// Runs `initial` tasks on `width` worker threads until every task is done. Parked tasks must be
+/// woken by the reactor or a `Handle`.
+pub fn run_green<T: GreenTask + std.Portable + ?Discard + std.Storable>(width: u64, move initial: Vec<T>) -> Report<T> needs { std.tasks.Tasks } {
+    let w = if width == 0 { 1 } else { width }
+    let core = start_core(move initial)
+    scope {
+        std.tasks.for_n_unordered(w, w) { i =>
+            worker_loop(share_core(core), i)
+        }
+    }
+    finish_core(move core)
 }
