@@ -9,6 +9,39 @@ Trait-based and service-based green threads (`pkg/green`), a readiness reactor f
 
 Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs here will change with the language.
 
+
+## Fn-pointer Flow operators (primary Flow API)
+
+With a Blood compiler built from `lseinc/blood@shareable-closures` (commit `8604877`, which treats
+capture-free `fn(...)` values as `Portable + Shareable + Scoped`), `pkg/flow` supports plain
+function-pointer operators directly on `Flow<T, S>` without per-operator trait structs:
+
+- `map(fn(move T) -> U)`
+- `filter(fn(T) -> bool)`
+- `map_cx(fn(move green.Cx, move T) -> U)` — receives live `Cx` (`id`, `worker`, `step`; OS thread id is never stored)
+- `on_each(fn(T) -> ())`, `on_each_cx(fn(green.Cx, T, LogSink) -> ())` — pushes `LogRecord`s into a value-level `LogSink`; the worker loop drains them into `std.Log` immediately after each step on the same worker thread
+- `try_map(fn(move T) -> std.Result<U, E>)` and `catch_err(fn(move E) -> U)` — errors flow as `Result` values down the pipeline
+- `take(n)`, `buffer(capacity)`, `on_workers(pool_size)`, `to_list()`, `fold(init, fn(move A, move T) -> A)`, `collect(collector)`
+
+The runtime never logs on its own; only records pushed by user `on_each_cx` lambdas are emitted.
+Existing trait-struct operators remain available via `map_op`, `filter_op`, `on_each_op`, and
+`fold_op`, and `green.TaskStep` / `green.StatePort` remain intact.
+
+### Patched compiler setup
+
+The durable patched compiler + `std-store` on this box live at `/workspace/blood-patched/`.
+Use `tools/patched-blood.sh` to build or invoke it:
+
+```sh
+./tools/patched-blood.sh --build   # builds from /workspace/blood (lseinc/blood@shareable-closures)
+./tools/patched-blood.sh check
+./tools/patched-blood.sh test
+./tools/patched-blood.sh build examples.hundred_items_fn.main -o /tmp/hundred_items_fn && /tmp/hundred_items_fn
+```
+
+Note: stock Blood 0.0.28 rejects fn-pointer Flow pipelines with `no impl of Shareable` because
+`TyNode.Fn` is `CrossingNode.One` in 0.0.28.
+
 ## Package layout
 
 ```
