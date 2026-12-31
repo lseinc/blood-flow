@@ -1,0 +1,369 @@
+/// Service-based green task runner with per-task state.
+///
+/// Blood trait impls are strictly pure and cannot declare `needs`, so `GreenTask.step` cannot call
+/// `std.Log` or other capability-bearing services. `TaskStep` is a `shareable service` whose
+/// implementing `layer` may declare `needs { std.Log }` (or any other shareable service), allowing
+/// task steps to log immediately from the pool worker thread running them.
+///
+/// Blood 0.0.28 has no generic services (`service TaskStep<T>` is a syntax error) and no generic
+/// service operations (`fn step<T>` is `not_built_yet`), so `TaskStep.step` cannot take the task
+/// state as a parameter. Instead each task's state lives in its runtime slot and is lent, for the
+/// duration of the step, to the `StatePort<T>` slot of the worker running it. The step layer holds
+/// the same port and reaches its task's state with `StatePort.with(port, cx, { mut s => ... })`,
+/// keyed by `cx.worker`. The runtime never inspects the state, and task code never indexes
+/// anything by `cx.id`. No thread id is stored anywhere.
+namespace green
+
+/// Capability-bearing green task interface. Implement via a `layer` with `needs { std.Log }` etc.
+/// The running task's state is reached through the `StatePort<T>` the layer holds.
+pub shareable service TaskStep {
+    fn step(cx: Cx) -> Step;
+}
+
+priv struct PortSlot<T> {
+    pub state: Option<T>,
+}
+
+/// Per-worker hand-off slots, sized by `run_service`, and whether a run currently owns the port.
+priv struct PortState<T> {
+    pub workers: Vec<PortSlot<T>>,
+    pub active: bool,
+}
+
+/// Hands each running task's state to the worker thread executing its step.
+///
+/// Create one with `StatePort.new()`, give it to the step layer and to `run_service`,
+/// and release it with `StatePort.release` after the run.
+pub struct StatePort<T> {
+    pub slots: std.sync.Shared<std.sync.Mutex<PortState<T>>>,
+    pub spawned: std.sync.Shared<std.sync.Mutex<Vec<T>>>,
+}
+
+priv fn drop_state<T: ?Discard + std.Storable>(move t: T) {
+    let sink = std.sync.Channel<T>.unbounded()
+    match sink.try_send(move t) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => drop_state(move item),
+        .Err(.Closed { item }) => drop_state(move item),
+    }
+    std.Vec.drain_with(std.sync.Channel.into_vec(move sink), { move x => drop_state(move x) })
+}
+
+priv fn drop_option<T: ?Discard + std.Storable>(move o: Option<T>) {
+    match move o {
+        .None => (),
+        .Some(x) => drop_state(move x),
+    }
+}
+
+/// Creates an empty port. Each `run_service` call sizes it to the number of workers in its pool.
+pub fn StatePort.new<T: std.Portable + ?Discard>() -> StatePort<T> {
+    StatePort<T> {
+        slots: std.sync.Shared.new_mutex(PortState<T> { workers: std.Vec.new_linear<PortSlot<T>>(), active: false }),
+        spawned: std.sync.Shared.new_mutex(std.Vec.new_linear<T>()),
+    }
+}
+
+priv fn drop_port_slots<T: ?Discard + std.Storable>(move v: Vec<PortSlot<T>>) {
+    std.Vec.drain_with(move v, { move s =>
+        let PortSlot { state } = move s
+        drop_option(move state)
+    })
+}
+
+/// Releases a port. Any state left in it is dropped.
+pub fn StatePort.release<T: std.Portable + ?Discard + std.Storable>(move p: StatePort<T>) {
+    let StatePort { slots, spawned } = move p
+    std.sync.Shared.release_mutex_with(move slots, { move ps =>
+        let PortState { workers, active: _ } = move ps
+        drop_port_slots(move workers)
+    })
+    std.sync.Shared.release_mutex_with(move spawned, { move v =>
+        std.Vec.drain_with(move v, { move x => drop_state(move x) })
+    })
+}
+
+priv fn port_put<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, worker: u64, move s: T) {
+    std.sync.Shared.with_mutex(p.slots, { mut ps =>
+        let old = std.mem.replace(mut ps.workers[worker].state, Option.Some(move s))
+        drop_option(move old)
+    })
+}
+
+priv fn port_take<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, worker: u64) -> Option<T> {
+    std.sync.Shared.with_mutex(p.slots, { mut ps => std.Option.take(mut ps.workers[worker].state) })
+}
+
+priv fn port_len<T: std.Portable + ?Discard>(p: StatePort<T>) -> u64 {
+    std.sync.Shared.with_mutex(p.slots, { mut ps => ps.workers.len() })
+}
+
+priv fn trap_no_state() requires false {}
+
+priv fn trap_StatePort_is_already_used_by_another_run_use_one_port_per_concurrent_run() requires false {}
+
+/// Claims the port for one run and resets it to one empty slot per worker.
+priv fn port_begin<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, workers: u64) {
+    let fresh: Vec<PortSlot<T>> = std.Vec.new_linear<PortSlot<T>>()
+    for _ in 0..workers { fresh.push_linear(PortSlot<T> { state: Option<T>.None }) }
+    let (busy, old) = std.sync.Shared.with_mutex(p.slots, { mut ps =>
+        if ps.active {
+            (true, move fresh)
+        } else {
+            ps.active = true
+            (false, std.mem.replace(mut ps.workers, move fresh))
+        }
+    })
+    drop_port_slots(move old)
+    if busy { trap_StatePort_is_already_used_by_another_run_use_one_port_per_concurrent_run() }
+    let leftovers = port_drain_spawned<T>(p)
+    std.Vec.drain_with(move leftovers, { move x => drop_state(move x) })
+}
+
+/// Clears the port's slots and makes it available for a later run.
+priv fn port_end<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>) {
+    let old = std.sync.Shared.with_mutex(p.slots, { mut ps =>
+        ps.active = false
+        std.mem.replace(mut ps.workers, std.Vec.new_linear<PortSlot<T>>())
+    })
+    drop_port_slots(move old)
+}
+
+/// Runs `f` on the state of the task running the step described by `cx`, found by `cx.worker`.
+/// Call it only from inside `TaskStep.step`, on the worker that is running that step; the state is
+/// put back before `with` returns, so changes persist across `Yield` steps and are returned in
+/// `ServiceReport.states`. Traps if `cx.worker` is out of range or that worker holds no state.
+pub fn StatePort.with<T: std.Portable + ?Discard + std.Storable, R: ?Discard>(p: StatePort<T>, cx: Cx, f: (mut T) -> R) -> R {
+    if cx.worker >= port_len(p) { trap_no_state() }
+    let taken = port_take<T>(p, cx.worker)
+    match move taken {
+        .None => {
+            trap_no_state()
+            StatePort.with<T, R>(p, cx, f)
+        },
+        .Some(s) => {
+            let st = s
+            let r = f(mut st)
+            port_put<T>(p, cx.worker, move st)
+            r
+        },
+    }
+}
+
+/// Spawns a new green task from inside `TaskStep.step`. The new task starts at step 1 and is
+/// scheduled on the shared ready queue once the current step returns.
+pub fn StatePort.spawn<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, move state: T) {
+    std.sync.Shared.with_mutex(p.spawned, { mut v => v.push_linear(move state) })
+}
+
+priv fn port_drain_spawned<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>) -> Vec<T> {
+    std.sync.Shared.with_mutex(p.spawned, { mut v => std.mem.take(mut v) })
+}
+
+/// Per-worker execution summary from `run_service`.
+@derive(Copy)
+pub struct WorkerStat {
+    pub worker: u64,
+    pub steps: u64,
+    pub tasks_touched: u64,
+    pub tasks_finished: u64,
+}
+
+/// Summary returned by `run_service`, including the final state of every task in id order.
+pub struct ServiceReport<T> {
+    pub pool_size: u64,
+    pub tasks: u64,
+    pub steps: u64,
+    pub workers_used: u64,
+    pub migrated: u64,
+    pub worker_stats: Vec<WorkerStat>,
+    pub states: Vec<T>,
+}
+
+priv struct TaskSlot<T> {
+    pub state: Option<T>,
+    pub steps: u64,
+    pub first_worker: u64,
+    pub migrated: bool,
+    pub done: bool,
+}
+
+priv struct WorkerTrack {
+    pub steps: u64,
+    pub touched: Vec<u64>,
+    pub finished: u64,
+}
+
+priv fn new_task_slot<T: ?Discard>(move state: T) -> std.sync.Shared<std.sync.Mutex<TaskSlot<T>>> {
+    std.sync.Shared.new_mutex(TaskSlot<T> { state: Option.Some(move state), steps: 0, first_worker: 0, migrated: false, done: false })
+}
+
+/// Runs one cooperative green task per value in `tasks` (task `id` is its position, later spawns
+/// follow) multiplexed onto `pool_size` worker OS threads, dispatching each step through the
+/// active `TaskStep` layer with the task's state lent through `port`. Sizes `port` to
+/// `pool_size` (0 means 1). A port can be reused by sequential runs; a second concurrent run on
+/// the same port traps.
+pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, move tasks: Vec<T>, port: StatePort<T>) -> ServiceReport<T> needs { std.tasks.Tasks, TaskStep } {
+    let w = if pool_size == 0 { 1 } else { pool_size }
+    port_begin<T>(port, w)
+    let count = tasks.len()
+    let ready = std.sync.Shared.new(std.sync.Channel<u64>.unbounded())
+    for i in 0..count { std.sync.Shared.with(ready, { ch => let _ = ch.try_send(i) }) }
+    if count == 0 { std.sync.Shared.with(ready, { ch => std.sync.Channel.close(ch) }) }
+    let live = std.sync.Shared.new(std.sync.Atomic.new(count))
+    let total_steps = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+
+    let tvec: Vec<std.sync.Shared<std.sync.Mutex<TaskSlot<T>>>> = std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<TaskSlot<T>>>>()
+    std.Vec.drain_with(move tasks, { move t => tvec.push_linear(new_task_slot(move t)) })
+    let table = std.sync.Shared.new_mutex(move tvec)
+
+    let wvec: Vec<std.sync.Shared<std.sync.Mutex<WorkerTrack>>> = std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<WorkerTrack>>>()
+    for _ in 0..w {
+        wvec.push_linear(std.sync.Shared.new_mutex(WorkerTrack { steps: 0, touched: [], finished: 0 }))
+    }
+    let wtracks = std.sync.Shared.new_mutex(move wvec)
+
+    scope {
+        std.tasks.for_n_unordered(w, w) { worker =>
+            let wslot = std.sync.Shared.with_mutex(wtracks, { mut ws => std.sync.Shared.share(ws[worker]) })
+            loop {
+                let got = std.sync.Shared.with(ready, { ch => match try ch.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
+                match got {
+                    .None => break,
+                    .Some(id) => {
+                        let tslot = std.sync.Shared.with_mutex(table, { mut ts => std.sync.Shared.share(ts[id]) })
+                        let (skip, step_num) = std.sync.Shared.with_mutex(tslot, { mut tr =>
+                            if tr.done {
+                                (true, tr.steps)
+                            } else {
+                                tr.steps += 1
+                                if tr.steps == 1 {
+                                    tr.first_worker = worker
+                                } else if tr.first_worker != worker {
+                                    tr.migrated = true
+                                }
+                                (false, tr.steps)
+                            }
+                        })
+                        if !skip {
+                            let cx = Cx {
+                                id: id,
+                                worker: worker,
+                                step: step_num,
+                            }
+                            let lent = std.sync.Shared.with_mutex(tslot, { mut tr => std.Option.take(mut tr.state) })
+                            match move lent {
+                                .None => (),
+                                .Some(s) => port_put<T>(port, worker, move s),
+                            }
+                            let outcome = TaskStep.step(cx)
+                            let back = port_take<T>(port, worker)
+                            std.sync.Shared.with_mutex(tslot, { mut tr =>
+                                let old = std.mem.replace(mut tr.state, move back)
+                                drop_option(move old)
+                            })
+                            let spawned = port_drain_spawned<T>(port)
+                            let n_spawned = spawned.len()
+                            if n_spawned > 0 {
+                                let _ = std.sync.Shared.with(live, { a => a.fetch_add(n_spawned, std.sync.Ordering.AcqRel) })
+                                std.Vec.drain_with(move spawned, { move t =>
+                                    let id2 = std.sync.Shared.with_mutex(table, { mut ts =>
+                                        let i = ts.len()
+                                        ts.push_linear(new_task_slot(move t))
+                                        i
+                                    })
+                                    std.sync.Shared.with(ready, { ch => let _ = ch.try_send(id2) })
+                                })
+                            } else {
+                                std.Vec.drain_with(move spawned, { move t => drop_state(move t) })
+                            }
+                            let _ = std.sync.Shared.with(total_steps, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
+                            let is_done = !(outcome is Step.Yield)
+                            std.sync.Shared.with_mutex(wslot, { mut wt =>
+                                wt.steps += 1
+                                let seen = false
+                                for x in wt.touched { if x == id { seen = true } }
+                                if !seen { wt.touched.push(id) }
+                                if is_done { wt.finished += 1 }
+                            })
+                            if outcome is Step.Yield {
+                                std.sync.Shared.with(ready, { ch => let _ = ch.try_send(id) })
+                            } else {
+                                std.sync.Shared.with_mutex(tslot, { mut tr => tr.done = true })
+                                let before = std.sync.Shared.with(live, { a => a.fetch_add(0xFFFFFFFFFFFFFFFF, std.sync.Ordering.AcqRel) })
+                                if before == 1 { std.sync.Shared.with(ready, { ch => std.sync.Channel.close(ch) }) }
+                            }
+                        }
+                        std.sync.Shared.release_mutex_with(move tslot, { move sl =>
+                            let TaskSlot { state, steps: _, first_worker: _, migrated: _, done: _ } = move sl
+                            drop_option(move state)
+                        })
+                    },
+                }
+            }
+            std.sync.Shared.release_mutex(move wslot)
+        }
+    }
+
+    let steps = std.sync.Shared.with(total_steps, { a => a.load(std.sync.Ordering.Acquire) })
+    let total_tasks = std.sync.Shared.with_mutex(table, { mut ts => ts.len() })
+    let migrated: u64 = 0
+    for i in 0..total_tasks {
+        let m = std.sync.Shared.with_mutex(table, { mut ts =>
+            std.sync.Shared.with_mutex(ts[i], { mut tr => tr.migrated })
+        })
+        if m { migrated += 1 }
+    }
+    let worker_stats: Vec<WorkerStat> = []
+    let workers_used: u64 = 0
+    for i in 0..w {
+        let st = std.sync.Shared.with_mutex(wtracks, { mut ws =>
+            std.sync.Shared.with_mutex(ws[i], { mut wt =>
+                WorkerStat {
+                    worker: i,
+                    steps: wt.steps,
+                    tasks_touched: wt.touched.len(),
+                    tasks_finished: wt.finished,
+                }
+            })
+        })
+        if st.steps > 0 { workers_used += 1 }
+        worker_stats.push(st)
+    }
+
+    let sink = std.sync.Channel<T>.unbounded()
+    std.sync.Shared.release_mutex_with(move table, { move v =>
+        std.Vec.drain_with(move v, { move s =>
+            std.sync.Shared.release_mutex_with(move s, { move slot =>
+                let TaskSlot { state, steps: _, first_worker: _, migrated: _, done: _ } = move slot
+                match move state {
+                    .Some(x) => match sink.try_send(move x) {
+                        .Ok(_) => (),
+                        .Err(.Full { item }) => drop_state(move item),
+                        .Err(.Closed { item }) => drop_state(move item),
+                    },
+                    .None => (),
+                }
+            })
+        })
+    })
+    let states = std.sync.Channel.into_vec(move sink)
+    port_end<T>(port)
+
+    std.sync.Shared.release_with(move ready, { move ch => std.sync.Channel.release(move ch) })
+    std.sync.Shared.release_with(move live, { move a => let _ = std.sync.Atomic.into_inner(move a) })
+    std.sync.Shared.release_with(move total_steps, { move a => let _ = std.sync.Atomic.into_inner(move a) })
+    std.sync.Shared.release_mutex_with(move wtracks, { move v =>
+        std.Vec.drain_with(move v, { move s => std.sync.Shared.release_mutex(move s) })
+    })
+
+    ServiceReport<T> {
+        pool_size: w,
+        tasks: total_tasks,
+        steps: steps,
+        workers_used: workers_used,
+        migrated: migrated,
+        worker_stats: worker_stats,
+        states: states,
+    }
+}

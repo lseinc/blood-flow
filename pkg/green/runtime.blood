@@ -29,15 +29,6 @@ pub enum Step {
     Park { fd: i32, writable: bool },
 }
 
-/// Scheduler information handed to a running task.
-@derive(Copy)
-pub struct Cx {
-    /// Id of the running task.
-    pub id: u64,
-    /// Index of the worker running this step.
-    pub worker: u64,
-}
-
 /// A cooperative task. Implement it on a struct whose fields hold the task's state.
 pub trait GreenTask {
     fn step(mut s: Self, cx: Cx) -> Step;
@@ -48,10 +39,12 @@ pub struct Slot<T> {
     pub task: std.sync.Mutex<T>,
 }
 
+@derive(Copy)
 pub struct Ctl {
     pub parked: bool,
     pub wake_pending: bool,
     pub done: bool,
+    pub step: u64,
 }
 
 /// A request to park a task until `fd` is ready. Sent by the scheduler to the reactor poller.
@@ -144,14 +137,21 @@ priv fn mark_parked(w: Waker, id: u64) -> bool {
     }
 }
 
-priv fn ctl_done(w: Waker, id: u64) -> bool {
+priv fn ctl_next_step(w: Waker, id: u64) -> (bool, u64) {
     let found = ctl_at(w, id)
     match move found {
-        .None => true,
+        .None => (true, 0),
         .Some(c) => {
-            let d = std.sync.Shared.with_mutex(c, { mut c => c.done })
+            let res = std.sync.Shared.with_mutex(c, { mut c =>
+                if c.done {
+                    (true, c.step)
+                } else {
+                    c.step += 1
+                    (false, c.step)
+                }
+            })
             release_ctl(move c)
-            d
+            res
         },
     }
 }
@@ -229,7 +229,7 @@ pub fn Handle.spawn<T: std.Portable + ?Discard + std.Storable>(h: Handle<T>, mov
 
 pub fn spawn_task<T: std.Portable + ?Discard + std.Storable>(core: Core<T>, move task: T) -> u64 {
     let slot = new_slot(move task)
-    let ctl = std.sync.Shared.new_mutex(Ctl { parked: false, wake_pending: false, done: false })
+    let ctl = std.sync.Shared.new_mutex(Ctl { parked: false, wake_pending: false, done: false, step: 0 })
     let id = std.sync.Shared.with_mutex(core.table, { mut t =>
         let i = t.len()
         std.Vec.push_linear(mut t, slot)
@@ -267,10 +267,11 @@ priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Cor
         .None => (),
         .Some(slot) => {
             let w = core.waker()
-            let skip = ctl_done(w, id)
+            let (skip, step_num) = ctl_next_step(w, id)
             if !skip {
                 note_worker(core, worker)
-                let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(Cx { id: id, worker: worker }) } })
+                let cx = Cx { id: id, worker: worker, step: step_num }
+                let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(cx) } })
                 let _ = std.sync.Shared.with(core.steps, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
                 std.sync.Shared.with_mutex(core.order, { mut o => o.push(id) })
                 match outcome {
@@ -371,7 +372,7 @@ pub fn start_core<T: std.Portable + ?Discard + std.Storable>(move initial: Vec<T
     match std.Vec.into_empty(move rev) { .Ok(_) => (), .Err { error } => std.Vec.drain_with(move error, { move t => consume_task(move t) }) }
     let ctls: Vec<std.sync.Shared<std.sync.Mutex<Ctl>>> = std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<Ctl>>>()
     for _ in 0..n {
-        std.Vec.push_linear(mut ctls, std.sync.Shared.new_mutex(Ctl { parked: false, wake_pending: false, done: false }))
+        std.Vec.push_linear(mut ctls, std.sync.Shared.new_mutex(Ctl { parked: false, wake_pending: false, done: false, step: 0 }))
     }
     let ready = std.sync.Channel<u64>.unbounded()
     for i in 0..n { let _ = ready.try_send(i) }

@@ -1,0 +1,236 @@
+namespace green
+
+/// Test log sink that records every logged event's structured Cx fields.
+@derive(Copy)
+pub struct CapturedEvent {
+    pub worker: u64,
+    pub os_thread: u64,
+    pub task: u64,
+    pub step: u64,
+}
+
+layer CaptureLog(events: std.sync.Shared<std.sync.Mutex<Vec<CapturedEvent>>>): std.Log needs { std.Log } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        let _ = level
+        let _ = target
+        true
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let worker: u64 = 0
+        let os_thread: u64 = 0
+        let task: u64 = 0
+        let step: u64 = 0
+        for f in fields {
+            match f {
+                .Uint(key, value) => {
+                    if key == "worker" { worker = value }
+                    else if key == "os_thread" { os_thread = value }
+                    else if key == "task" { task = value }
+                    else if key == "step" { step = value }
+                },
+                _ => (),
+            }
+        }
+        std.sync.Shared.with_mutex(events, { mut v =>
+            v.push(CapturedEvent {
+                worker: worker,
+                os_thread: os_thread,
+                task: task,
+                step: step,
+            })
+        })
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        std.Log.begin_span(level, target, parent, name, fields)
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        std.Log.end_span(move open, status, fields)
+    }
+}
+
+/// Task state owned by each green task.
+@derive(Copy)
+pub struct Tally {
+    pub start: u64,
+    pub count: u64,
+    pub seen_steps: u64,
+}
+
+/// Adds 1 to its own `count` on every step and finishes after `steps_per_task` steps.
+layer Counting(port: StatePort<Tally>, steps_per_task: u64): TaskStep needs { std.Log } {
+    fn step(cx: Cx) -> Step {
+        StatePort.with<Tally, Step>(port, cx, { mut s =>
+            s.count += 1
+            s.seen_steps = cx.step
+            cx.log_info("task ${cx.id} count ${s.count}")
+            if cx.step >= steps_per_task { Step.Done } else { Step.Yield }
+        })
+    }
+}
+
+fn tallies(n: u64) -> Vec<Tally> {
+    let v: Vec<Tally> = []
+    for i in 0..n { v.push(Tally { start: i, count: 0, seen_steps: 0 }) }
+    v
+}
+
+test "run_service logs immediately from workers with cx fields" {
+    let events = std.sync.Shared.new_mutex(Vec<CapturedEvent>.new())
+    let port = StatePort.new<Tally>()
+    let r = provide {
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        CaptureLog(events),
+        WithThread,
+        Counting(port, 3),
+    } {
+        run_service<Tally>(4, tallies(16), port)
+    }
+    assert r.tasks == 16
+    assert r.steps == 48
+    assert r.worker_stats.len() == 4
+
+    let sum_steps: u64 = 0
+    for w in r.worker_stats {
+        assert w.worker < 4
+        sum_steps += w.steps
+    }
+    assert sum_steps == 48
+
+    let logged = std.sync.Shared.with_mutex(events, { mut v => v.len() })
+    assert logged == 48
+    let all_valid = std.sync.Shared.with_mutex(events, { mut v =>
+        let ok = true
+        for e in v {
+            if e.worker >= 4 || e.os_thread == 0 || e.task >= 16 || e.step == 0 || e.step > 3 {
+                ok = false
+            }
+        }
+        ok
+    })
+    assert all_valid
+    std.sync.Shared.release_mutex(move events)
+
+    assert r.states.len() == 16
+    let persisted = true
+    for i in 0..r.states.len() {
+        let s = r.states[i]
+        if s.start != i || s.count != 3 || s.seen_steps != 3 { persisted = false }
+    }
+    assert persisted
+    StatePort.release<Tally>(move port)
+}
+
+test "run_service with std.Log.Null returns final task states" {
+    let port = StatePort.new<Tally>()
+    let r = provide {
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        Counting(port, 2),
+    } {
+        run_service<Tally>(2, tallies(6), port)
+    }
+    assert r.tasks == 6
+    assert r.steps == 12
+    assert r.worker_stats.len() == 2
+    assert r.states.len() == 6
+    let ok = true
+    for s in r.states { if s.count != 2 { ok = false } }
+    assert ok
+    StatePort.release<Tally>(move port)
+}
+
+/// Spawns one extra task from the first step of task state 0.
+layer Spawner(port: StatePort<Tally>): TaskStep {
+    fn step(cx: Cx) -> Step {
+        StatePort.with<Tally, Step>(port, cx, { mut s =>
+            if cx.step == 1 && s.start == 0 {
+                StatePort.spawn<Tally>(port, Tally { start: 100, count: 0, seen_steps: 0 })
+            }
+            s.count += 1
+            if cx.step >= 2 { Step.Done } else { Step.Yield }
+        })
+    }
+}
+
+test "a step can spawn a new task that owns its own state" {
+    let port = StatePort.new<Tally>()
+    let r = provide {
+        std.tasks.PoolTasks,
+        Spawner(port),
+    } {
+        run_service<Tally>(2, tallies(3), port)
+    }
+    assert r.tasks == 4
+    assert r.states.len() == 4
+    assert r.steps == 8
+    let spawned_ok = false
+    for s in r.states {
+        assert s.count == 2
+        if s.start == 100 { spawned_ok = true }
+    }
+    assert spawned_ok
+    StatePort.release<Tally>(move port)
+}
+
+test "run_service with no tasks returns an empty report" {
+    let port = StatePort.new<Tally>()
+    let r = provide {
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        Counting(port, 2),
+    } {
+        run_service<Tally>(2, tallies(0), port)
+    }
+    assert r.tasks == 0
+    assert r.steps == 0
+    assert r.states.len() == 0
+    StatePort.release<Tally>(move port)
+}
+
+test "green.Console bundle wires the pool, thread ids, and LineLog" {
+    let port = StatePort.new<Tally>()
+    let r = provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        Console,
+        Counting(port, 2),
+    } {
+        run_service<Tally>(3, tallies(9), port)
+    }
+    assert r.tasks == 9
+    assert r.steps == 18
+    assert r.states.len() == 9
+    let ok = true
+    for s in r.states { if s.count != 2 { ok = false } }
+    assert ok
+    StatePort.release<Tally>(move port)
+}
+
+test "one StatePort is resized for sequential runs with different pool sizes" {
+    let port = StatePort.new<Tally>()
+    provide {
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        Counting(port, 2),
+    } {
+        let a = run_service<Tally>(1, tallies(3), port)
+        assert a.pool_size == 1
+        assert a.states.len() == 3
+        for s in a.states { assert s.count == 2 }
+
+        let b = run_service<Tally>(5, tallies(10), port)
+        assert b.pool_size == 5
+        assert b.states.len() == 10
+        for s in b.states { assert s.count == 2 }
+
+        let c = run_service<Tally>(0, tallies(2), port)
+        assert c.pool_size == 1
+        assert c.states.len() == 2
+        for s in c.states { assert s.count == 2 }
+    }
+    let n = std.sync.Shared.with_mutex(port.slots, { mut ps => ps.workers.len() })
+    assert n == 0
+    StatePort.release<Tally>(move port)
+}

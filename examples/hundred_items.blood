@@ -1,233 +1,52 @@
-/// Processes 100 items as green tasks on a pool of 4 OS threads.
-/// Trait steps cannot hold I/O capabilities, so each step sends an event to main, which prints it live.
+/// Demo: 100 green tasks on 4 OS worker threads logging immediately via std.Log.
+///
+/// Each task owns its item: step 1 logs and yields back to the shared ready queue
+/// so tasks interleave and migrate across workers; step 2 computes value = item * 2,
+/// logs it, and finishes. `green.Console` supplies the pool, thread-id source, and
+/// `LineLog` over `std.Log.Null`.
+///
+/// To log elsewhere, provide your own sink instead of `green.Console`, e.g.
+/// `std.tasks.PoolTasks, std.Log.Null, log.File(...), green.WithThread`.
 namespace examples.hundred_items
 
-priv shareable extern service ThreadIds {
-    fn gettid() -> i32 = "gettid";
-}
-
-@derive(Copy, std.Show)
-pub struct StepEvent {
-    pub item: u64,
-    pub step: u64,
-    pub worker: u64,
-    pub runtime_thread: u64,
-    pub value: u64,
-}
-
 @derive(Copy)
-pub struct ThreadMap {
-    pub runtime_thread: u64,
-    pub os_thread: u64,
-}
-
 pub struct Item {
-    pub index: u64,
+    pub item: u64,
     pub value: u64,
-    pub steps: u64,
-    pub events: std.sync.Shared<std.sync.Channel<StepEvent>>,
 }
 
-impl green.GreenTask for Item {
-    fn step(mut s: Item, cx: green.Cx) -> green.Step {
-        let runtime_thread = std.perf.thread_id()
-        // A little work on every step, so other workers have time to pick up tasks.
-        let acc: u64 = s.index
-        for j in 0..2000 {
-            acc = (acc * 31 + j + 1) % 1000003
-        }
-        s.steps += 1
-        s.value = s.index * 2
-
-        let event = StepEvent {
-            item: s.index,
-            step: s.steps,
-            worker: cx.worker,
-            runtime_thread: runtime_thread,
-            value: s.value,
-        }
-        std.sync.Shared.with(s.events, { ch => let _ = ch.try_send(event) })
-        if s.steps >= 3 { green.Step.Done } else { green.Step.Yield }
-    }
-}
-
-@derive(Copy)
-pub struct Stats {
-    pub total: u64,
-    pub steps: u64,
-    pub value_sum: u64,
-}
-
-pub struct RunArg {
-    pub pool_size: u64,
-    pub tasks: std.sync.Channel<Item>,
-    pub events: std.sync.Shared<std.sync.Channel<StepEvent>>,
-    pub threads: std.sync.Shared<std.sync.Mutex<Vec<ThreadMap>>>,
-    pub result: std.sync.Shared<std.sync.Channel<Stats>>,
-}
-
-fn release_item(move t: Item) {
-    let Item { index: _, value: _, steps: _, events } = move t
-    release_events(move events)
-}
-
-fn release_events(move ch: std.sync.Shared<std.sync.Channel<StepEvent>>) {
-    std.sync.Shared.release_with(move ch, { move c => std.sync.Channel.release(move c) })
-}
-
-fn release_threads(move m: std.sync.Shared<std.sync.Mutex<Vec<ThreadMap>>>) {
-    std.sync.Shared.release_mutex(move m)
-}
-
-fn release_result(move ch: std.sync.Shared<std.sync.Channel<Stats>>) {
-    std.sync.Shared.release_with(move ch, { move c => std.sync.Channel.release(move c) })
-}
-
-/// Same fixed pool as green.run_green, but each worker records its real OS thread id first.
-/// Traits in Blood are pure, so Item.step itself cannot call C's gettid.
-fn run_coordinator(move arg: RunArg) -> u64 needs { std.tasks.Tasks, ThreadIds } {
-    let RunArg { pool_size, tasks, events, threads, result } = move arg
-    let initial = std.sync.Channel.into_vec(move tasks)
-    let core = green.start_core(move initial)
-    scope {
-        std.tasks.for_n_unordered(pool_size, pool_size) { i =>
-            let mapping = ThreadMap {
-                runtime_thread: std.perf.thread_id(),
-                os_thread: ThreadIds.gettid().to_u64(),
+/// Step layer. Because `green.TaskStep` is a shareable service, this layer declares
+/// `needs { std.Log }` and logs immediately on the worker.
+layer ProcessItems(port: green.StatePort<Item>): green.TaskStep needs { std.Log } {
+    fn step(cx: green.Cx) -> green.Step {
+        green.StatePort.with<Item, green.Step>(port, cx, { mut s =>
+            if cx.step == 1 {
+                cx.log_info("item ${s.item} start")
+                green.Step.Yield
+            } else {
+                s.value = s.item * 2
+                cx.log_info("item ${s.item} value ${s.value}")
+                green.Step.Done
             }
-            std.sync.Shared.with_mutex(threads, { mut m => m.push(mapping) })
-            green.worker_loop(green.share_core(core), i)
-        }
+        })
     }
-    let report = green.finish_core(move core)
-    let total = std.Vec.len_linear(report.tasks)
-    let value_sum: u64 = 0
-    for t in std.Vec.view_linear(report.tasks) { value_sum += t.value }
-    let steps = report.steps
-    std.Vec.drain_with(move report.tasks, { move t => release_item(move t) })
-    let stats = Stats { total: total, steps: steps, value_sum: value_sum }
-    std.sync.Shared.with(result, { ch => let _ = ch.try_send(stats) })
-    std.sync.Shared.with(events, { ch => std.sync.Channel.close(ch) })
-    release_events(move events)
-    release_threads(move threads)
-    release_result(move result)
-    0
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } { provide { std.sys.Threads.Live, std.tasks.PoolTasks, ThreadIds } {
-    let pool_size: u64 = 4
-    let events = std.sync.Shared.new(std.sync.Channel<StepEvent>.unbounded())
-    let threads = std.sync.Shared.new_mutex(std.Vec.new<ThreadMap>())
-    let result = std.sync.Shared.new(std.sync.Channel<Stats>.unbounded())
-    let tasks = std.sync.Channel<Item>.unbounded()
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let tasks: Vec<Item> = []
+    for i in 0..100 { tasks.push(Item { item: i, value: 0 }) }
+    let port = green.StatePort.new<Item>()
 
-    let items: Vec<u64> = []
-    for i in 0..100 { items.push(i) }
-    for item in items {
-        let t = Item { index: item, value: 0, steps: 0, events: std.sync.Shared.share(events) }
-        match tasks.try_send(move t) {
-            .Ok(()) => (),
-            .Err(.Full { item }) => release_item(move item),
-            .Err(.Closed { item }) => release_item(move item),
-        }
+    let report = provide { green.Console, ProcessItems(port) } {
+        green.run_service<Item>(4, move tasks, port)
     }
 
-    let arg = RunArg {
-        pool_size: pool_size,
-        tasks: move tasks,
-        events: std.sync.Shared.share(events),
-        threads: std.sync.Shared.share(threads),
-        result: std.sync.Shared.share(result),
+    let sum = 0
+    for s in report.states { sum += s.value }
+    let summary = "\nsummary: ${report.tasks} tasks, ${report.steps} steps, ${report.migrated} migrated across ${report.workers_used}/${report.pool_size} workers, sum of values ${sum}\n"
+    for w in report.worker_stats {
+        summary = "${summary}  worker ${w.worker}: ${w.steps} steps, ${w.tasks_touched} tasks touched, ${w.tasks_finished} tasks finished\n"
     }
-    let runner = std.sys.Thread.spawn(move arg, run_coordinator)
-
-    let touched: Vec<Vec<u64>> = []
-    let step_counts: Vec<u64> = []
-    let finished: Vec<u64> = []
-    for _ in 0..pool_size {
-        touched.push([])
-        step_counts.push(0)
-        finished.push(0)
-    }
-    let first: Vec<u64> = []
-    let migrated: Vec<bool> = []
-    for _ in 0..100 {
-        first.push(0)
-        migrated.push(false)
-    }
-    let os_ids: Vec<u64> = []
-    for _ in 0..pool_size { os_ids.push(0) }
-
-    match move runner {
-        .Ok(handle) => {
-            loop {
-                let got = std.sync.Shared.with(events, { ch => match try ch.recv() { .Ok(e) => Option.Some(e), .Err(_) => Option<StepEvent>.None } })
-                match got {
-                    .None => break,
-                    .Some(e) => {
-                        let os = std.sync.Shared.with_mutex(threads, { mut m =>
-                            let found: u64 = 0
-                            for entry in m {
-                                if entry.runtime_thread == e.runtime_thread { found = entry.os_thread }
-                            }
-                            found
-                        })
-                        let w = e.worker
-                        step_counts[w] += 1
-                        os_ids[w] = os
-                        let seen = false
-                        for x in touched[w] { if x == e.item { seen = true } }
-                        if !seen { touched[w].push(e.item) }
-                        if e.step == 1 {
-                            first[e.item] = e.runtime_thread
-                        } else if first[e.item] != e.runtime_thread {
-                            migrated[e.item] = true
-                        }
-                        if e.step == 3 { finished[w] += 1 }
-                        let line = if os != 0 {
-                            "item ${e.item} | pool worker ${w} | os thread ${os} | step ${e.step} | value ${e.value}\n"
-                        } else {
-                            "item ${e.item} | pool worker ${w} | os thread unavailable | step ${e.step} | value ${e.value}\n"
-                        }
-                        match try std.sys.Stdio.write_out(line) { .Ok(()) => (), .Err(_) => () }
-                    },
-                }
-            }
-            let _ = std.sys.Thread.join(move handle)
-        },
-        .Err(err) => {
-            let RunArg { pool_size: _, tasks, events: e2, threads: t2, result: r2 } = move err.arg
-            std.sync.Channel.close_drain(move tasks, { move t => release_item(move t) })
-            release_events(move e2)
-            release_threads(move t2)
-            release_result(move r2)
-            release_events(move events)
-            release_threads(move threads)
-            release_result(move result)
-            return 1
-        },
-    }
-
-    let stats = std.sync.Shared.with(result, { ch => match ch.try_recv() { .Ok(v) => v, .Err(_) => Stats { total: 0, steps: 0, value_sum: 0 } } })
-    let out = "\nSummary\n"
-    out.push("pool size: ${pool_size}\n")
-    out.push("total items: ${stats.total}\n")
-    out.push("total steps: ${stats.steps}\n")
-    for w in 0..pool_size {
-        let tid = os_ids[w]
-        let n = touched[w].len()
-        let f = finished[w]
-        let c = step_counts[w]
-        out.push("worker ${w} | os thread ${tid}: ${n} items processed, ${f} items finished, ${c} steps\n")
-    }
-    let moved: u64 = 0
-    for m in migrated { if m { moved += 1 } }
-    out.push("items that migrated between threads: ${moved}\n")
-    out.push("sum of values: ${stats.value_sum}\n")
-
-    release_events(move events)
-    release_threads(move threads)
-    release_result(move result)
-    match try std.sys.Stdio.write_out(out) { .Ok(()) => (), .Err(_) => return 1 }
-    0
-} }
+    green.StatePort.release<Item>(move port)
+    match try std.sys.Stdio.write_out(summary) { .Ok(()) => 0, .Err(_) => 1 }
+}

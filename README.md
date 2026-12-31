@@ -4,7 +4,7 @@ This includes green threads over non-blocking I/O so we can do things similar to
 
 Any constructive comments appreciated.
 
-Trait-based green threads (`pkg/green`), a readiness reactor for non-blocking I/O
+Trait-based and service-based green threads (`pkg/green`), a readiness reactor for non-blocking I/O
 (`pkg/green/reactor`), and cold Flow-style streams (`pkg/flow`) inspired by Kotlin Flow.
 
 Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs here will change with the language.
@@ -15,8 +15,11 @@ Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs
 workspace.blood                 members: pkg/**, examples
 pkg/green/
   package.blood                 package "green"
+  context.blood                 Cx, Cx.log_*, WithThread, LineLog, Console
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
+  service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
   runtime_tests.blood
+  service_tests.blood
   reactor/
     reactor.blood               Reactor, Waiter, poll_once, wait, reactive read / write
     poller.blood                PollerThread and run_green_io
@@ -29,7 +32,7 @@ pkg/flow/
 examples/
   package.blood                 package "examples"
   green_flow.blood              runnable flow demo (default binary)
-  hundred_items.blood           100 concurrent green tasks with live thread output
+  hundred_items.blood           100 concurrent green tasks logging live via std.Log
 ```
 
 ## Build and test
@@ -54,16 +57,60 @@ Build and run the flow demo:
 cd examples && blood build && ./green_flow
 ```
 
-Build and run the 100-item green-thread demo:
+Build and run the 100-item green-thread tracing demo:
 
 ```sh
 cd examples && blood build examples.hundred_items.main -o hundred_items && ./hundred_items
 ```
 
-The second demo processes 100 items as green tasks on a pool of 4 workers. Each item yields twice.
-As the tasks run, main prints one line per step with the item number, pool worker index and real
-Linux OS thread id (from libc gettid, declared as FFI by the examples package). A summary at the
-end shows how much work each worker did.
+The second demo runs 100 green tasks on a pool of 4 workers. Each task owns its own state,
+`Item { item, value }`. Step 1 logs and yields back to the shared ready queue so tasks interleave
+and migrate across workers; step 2 computes `value = item * 2`, logs it, and finishes. The final
+states come back in `report.states`. Every log line is emitted
+immediately from the worker thread running the step through Blood's `std.Log` service using the
+default `green.LineLog` format:
+
+```
+2026-12-31T06:37:12.822054341Z | worker 0 | thread 125433 | item 0 start
+2026-12-31T06:37:12.822079423Z | worker 2 | thread 125431 | item 2 start
+2026-12-31T06:37:12.822566551Z | worker 1 | thread 125434 | item 93 value 186
+2026-12-31T06:37:12.822568044Z | worker 2 | thread 125431 | item 99 value 198
+```
+
+A summary at the end shows total steps, migrations across workers, and per-worker step counts.
+
+### Minimal setup
+
+`main` provides one bundle plus the task layer:
+
+```blood
+let port = green.StatePort.new<Item>()
+let report = provide { green.Console, ProcessItems(port) } {
+    green.run_service<Item>(4, move tasks, port)
+}
+green.StatePort.release<Item>(move port)
+```
+
+- `green.Console` is a composite layer: `std.tasks.PoolTasks`, `std.Log.Null`, and `LineLog`.
+- The bundle cannot be installed by the library itself. A non-entry function may provide a layer
+  only if it already holds that service: "cannot provide layer `std.tasks.PoolTasks` in a
+  non-entry function without holding its service". So `main` provides the bundle.
+- **`StatePort`** passes each task's own state between the runtime and the step layer. Before a
+  step, the runtime takes that task's state out of the task's slot and puts it in the port's slot
+  for the worker running the step; the layer reads and changes it with `StatePort.with(port, cx, ...)`,
+  and after the step the runtime puts it back. The port stays in `main` and is passed to the step
+  layer because it is generic over the
+  task state type. `Cx` is not generic, a generic service (`service S<T>`) is
+  `syntax_error: expected '{', found '<'`, and a generic service operation is
+  `not_built_yet: service`, so nothing non-generic can hand the port or the state to the layer.
+  The layer also borrows the port while it is provided, so the runtime cannot take and release it
+  inside the run ("cannot mutate or move `port` while a view of it is still live").
+- Create the port with `green.StatePort.new<T>()`, without a size. Each `run_service` call sizes
+  it to its own `pool_size` and clears it when the run ends. A port can be reused by sequential
+  runs; if a second run starts on a port that is still in use, that run traps.
+- To override logging, provide the pieces instead of `Console`, as in the file example below.
+
+Thread ids appear only in the log lines, where they are read at the moment each line is written.
 
 ## Design
 
@@ -71,10 +118,27 @@ end shows how much work each worker did.
 
 Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS threads.
 
-- A task is a struct implementing `trait GreenTask { fn step(mut s: Self, cx: Cx) -> Step }`.
-  Its fields are its continuation. Tasks are **stackless state machines**: `step` does a bounded
-  amount of work and returns `Step.Yield`, `Step.Park { fd, writable }`, or `Step.Done`.
-- `run_green(pool_size, initial)` starts exactly `pool_size` worker threads with one
+- **Pure trait tasks (`GreenTask` + `run_green`)**: a task is a struct implementing
+  `trait GreenTask { fn step(mut s: Self, cx: Cx) -> Step }`. Its fields are its continuation.
+  Tasks are **stackless state machines**: `step` does a bounded amount of work and returns
+  `Step.Yield`, `Step.Park { fd, writable }`, or `Step.Done`.
+- **Capability-bearing service tasks (`TaskStep` + `run_service`)**: Blood trait impls are
+  strictly pure and cannot declare `needs`. To let task code call `std.Log` (or other shareable
+  services) directly from the worker thread running the step, `green.TaskStep` is a `shareable
+  service { fn step(cx: Cx) -> Step; }`. User code implements a `layer` with `needs { std.Log }`
+  and runs it with `green.run_service<T>(pool_size, move tasks, port)`.
+- **Per-task state on the service path.** Each value in `tasks` becomes one green task that owns
+  that value. The runtime keeps it in the task's slot and, before each step, lends it to the
+  `StatePort<T>` slot of the worker running the step. The step layer holds the same port and
+  reaches the state with `StatePort.with(port, cx, { mut s => ... })`, keyed by `cx.worker`.
+  It traps if that worker holds no lent state, so calling it outside a step fails instead of hanging. Changes persist across `Yield` steps, and the final states are
+  returned in `ServiceReport.states` in task-id order. `cx.id` is only an opaque tracing id.
+  A step can start another task with `StatePort.spawn(port, move state)`.
+- **Why a port instead of `TaskStep<T>`.** Blood 0.0.28 cannot declare a generic service
+  (`pub shareable service TaskStep<T>` is `syntax_error: expected '{', found '<'`) or a generic
+  service operation (`fn step<T>(mut state: T, cx: Cx)` is `not_built_yet: service`), and a
+  service operation takes no type arguments. So `step` cannot receive `mut state: T` directly.
+- Both runners start exactly `pool_size` worker threads with one
   `std.tasks.for_n_unordered(pool_size, pool_size)`. There is no `fork` per task.
 - The ready queue is a shared `Channel<u64>` of task ids. A worker receives an id, steps that
   task, and either re-enqueues it (`Yield`), leaves it parked (`Park`), or decrements the live
@@ -83,8 +147,66 @@ Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS thr
   parallel. The table lock is held only to look up a slot.
 - `Handle.spawn` adds a task before or while the scheduler runs. `Handle.wake` re-enqueues a
   parked task. A wake that arrives before the task finishes parking is remembered.
-- Dispatch uses trait methods, not stored function pointers. Blood rejects runtime function
-  values inside parallel callbacks (`worker_violation`: captures must be `Shareable`).
+- Dispatch uses trait methods or shareable services, not stored function pointers. Blood rejects
+  runtime function values inside parallel callbacks (`worker_violation`: captures must be `Shareable`).
+
+### Execution context and `std.Log` tracing
+
+Every dispatched step receives a `green.Cx` populated by the runtime on the worker thread:
+
+- `cx.id`: task id (`0..count`)
+- `cx.worker`: pool worker index (`0..pool_size`)
+- `cx.step`: 1-based step number for this task
+
+`Cx` provides convenience helpers (`cx.log_info(msg)`, `cx.log_debug(msg)`, `cx.log(level, target, msg)`,
+`cx.log_with(level, target, msg, extra_fields)`) that emit immediately to `std.Log` with
+structured fields `task`, `worker`, and `step`. `Cx` carries no thread id: thread ids are
+never stored, they are read when a log entry is created.
+
+`green.LineLog` is a `std.Log` layer (`needs { std.Log, std.sys.Stdio, std.sys.Clock }`) that
+formats each event on the calling thread as `date-time | worker N | thread TID | message` and
+forwards it to the underlying `std.Log` layer. It takes the worker index from the event's `worker`
+field and reads the thread id itself while formatting the line. It also
+adds `.Uint("os_thread", tid)` to the forwarded event.
+
+`green.WithThread` is a small `std.Log` layer (`needs { std.Log }`) that does only that:
+on each `emit`, `begin_span`, and `end_span` it appends
+`.Uint("os_thread", tid)` before forwarding. Use it when you do not want `LineLog`'s stdout lines
+but still want sinks such as `log.File` or an otel sink to record the thread id.
+
+The thread id in every log line and `os_thread` field is the OS thread handle from Blood's runtime.
+
+#### Swapping logging backends via `provide`
+
+Because task code only depends on `std.Log`, you can swap or stack any Blood `pkg/log` or
+`pkg/otel` backend at the composition root without changing task code:
+
+- **Log to a JSONL file (`pkg/log` `log.File`)** — add `Dep { name: "log" }` and `.Fs` to
+  `package.blood`, then replace (or stack with) `green.LineLog`:
+
+```blood
+provide {
+    std.tasks.PoolTasks,
+    std.Log.Null,
+    log.File(log.File.Config { path: "trace.jsonl", min_level: .Info }),
+    green.WithThread,
+    ProcessItems(port),
+} {
+    green.run_service<Item>(4, move tasks, port)
+}
+```
+
+  Layers later in the `provide` list wrap the ones before them, so `green.WithThread` sits above
+  `log.File(...)` and the file receives each event with `os_thread` added at emit time.
+  `green.LineLog` adds the same field, so stacking `green.LineLog` above `log.File(...)` writes
+  both the human-readable lines to stdout and structured JSONL (with `worker`, `os_thread`,
+  `task`, `step` fields) to disk. Without `WithThread` or `LineLog`, file records carry
+  `task`, `worker`, and `step` but no thread id.
+
+- **Export to OpenTelemetry (`pkg/otel/http` `otel.http.LogSink`)** — put `std.Log.Null` and
+  `http.Client` in an outer `provide`, and wire `otel.http.LogSink` in an inner `provide` (or
+  via `otel.http.with_worker`) so every `cx.log_*` event and any `std.Log.with_span` attributes
+  are exported over OTLP without modifying task steps.
 
 ### Flow
 
@@ -115,14 +237,14 @@ fd numbers; the reactor never closes them.
 - `map` and `flat_map` often need the pipeline type written on a binding, because Blood does not
   infer every operator type argument from the result alone.
 - Flow element types must be `Clone + Storable + Portable`. Pipeline sources must be `Discard`.
-- A trait `step` cannot declare `needs`, so a task cannot call `std.sys.Net` directly unless the
-  package declares the `.Net` capability. The poller test parks on a socket fd and lets the
-  poller observe readiness; the reactor's own read/write helpers still perform the I/O.
+- A trait `GreenTask.step` cannot declare `needs` (Blood trait impls are strictly pure). Use the
+  `green.TaskStep` service + `green.run_service` when task steps need `std.Log` or other
+  shareable services.
 - `flat_map` expands each value into a `Vec` when that value is pulled, rather than streaming a nested flow lazily.
 - Spawn while running works through `Handle.spawn`. If every task has already finished, the ready
   queue is closed and a late spawn is not picked up.
 - The reactor is level-triggered and tested on Linux with Unix socket pairs. io_uring is not used.
-- Lint reports advice (`unmarked_copy`, one `shadowed_param`) and exits 0.
+- Lint reports advice (`unmarked_copy`, one `shadowed_param`) on pre-existing files and exits 0.
 
 ---
 Copyright 2026, Lucas Software Engineering, Inc.
