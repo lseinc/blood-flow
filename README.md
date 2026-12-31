@@ -28,7 +28,8 @@ pkg/flow/
   flow_tests.blood
 examples/
   package.blood                 package "examples"
-  green_flow.blood              runnable demo
+  green_flow.blood              runnable flow demo (default binary)
+  hundred_items.blood           100 concurrent green tasks with live thread output
 ```
 
 ## Build and test
@@ -44,6 +45,25 @@ cd examples && blood build && ./green_flow
 `blood build` must run inside a member package (the root is a workspace without its own
 `package.blood`). A file's namespace must match its path, e.g. `examples/green_flow.blood`
 declares `namespace examples.green_flow`.
+
+## Examples
+
+Build and run the flow demo:
+
+```sh
+cd examples && blood build && ./green_flow
+```
+
+Build and run the 100-item green-thread demo:
+
+```sh
+cd examples && blood build examples.hundred_items.main -o hundred_items && ./hundred_items
+```
+
+The second demo processes 100 items as green tasks on a pool of 4 workers. Each item yields twice.
+As the tasks run, main prints one line per step with the item number, pool worker index and real
+Linux OS thread id (from libc gettid, declared as FFI by the examples package). A summary at the
+end shows how much work each worker did.
 
 ## Design
 
