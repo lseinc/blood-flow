@@ -5,5 +5,4 @@ Package {
     src: "."
     caps: []
     test_caps: [.Stdio, .Scheduler, .Net, .Clock]
-    ffi: Ffi { symbols: ["gettid"] }
 }

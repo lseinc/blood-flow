@@ -82,7 +82,6 @@ test "run_service logs immediately from workers with cx fields" {
         std.tasks.PoolTasks,
         std.Log.Null,
         CaptureLog(events),
-        OsThread.Runtime,
         WithThread,
         Counting(port, 3),
     } {

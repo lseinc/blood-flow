@@ -1,29 +1,9 @@
 /// Execution context, OS thread identity, and `std.Log` formatting for green tasks.
 namespace green
 
-/// Direct Linux `gettid(2)` binding for real kernel thread ids.
-pub shareable extern service LinuxTid {
-    @target(os = "linux") fn gettid() -> i32 = "gettid";
-}
-
-/// Thread-identity service read by log layers at the moment a log entry is created. Thread ids are
-/// never stored in `Cx` or in the runtime. Defaults to `OsThread.Runtime` (`std.perf.thread_id()`);
-/// provide `LinuxTid` and `OsThread.Linux` at `main` to read real Linux kernel thread ids (`gettid`).
-pub shareable service OsThread default OsThread.Runtime {
-    fn current() -> u64;
-}
-
-/// Default `OsThread` layer: uses Blood's `std.perf.thread_id()`.
-pub layer OsThread.Runtime: OsThread {
-    fn current() -> u64 { std.perf.thread_id() }
-}
-
-/// Linux `OsThread` layer: returns the real kernel thread id from `gettid(2)`.
-pub layer OsThread.Linux: OsThread needs { LinuxTid } {
-    fn current() -> u64 {
-        if std.os.linux() { LinuxTid.gettid().to_u64() } else { std.perf.thread_id() }
-    }
-}
+/// Reads the OS thread handle of the calling thread at the moment a log entry is created.
+/// Never stored in Cx or in the runtime.
+priv fn current_os_thread() -> u64 { std.perf.thread_id() }
 
 /// Scheduler context handed to every task step.
 @derive(Copy)
@@ -89,27 +69,27 @@ priv fn with_thread_field(fields: [std.log.Field], tid: u64) -> Vec<std.log.Fiel
     out
 }
 
-/// `std.Log` layer that adds `.Uint("os_thread", OsThread.current())` to every event and span at
+/// `std.Log` layer that adds an `os_thread` field identifying the calling OS thread to every event and span at
 /// the moment it is emitted, on the thread that emitted it, then forwards it downstream.
 ///
 /// Stack it directly above a sink so the sink records the thread id, e.g.
-/// `provide { std.Log.Null, log.File(...), green.WithThread, green.LinuxTid, green.OsThread.Linux }`.
+/// `provide { std.Log.Null, log.File(...), green.WithThread }`.
 /// Nothing stores the thread id: it is read on each `emit` / `begin_span` / `end_span`.
-pub layer WithThread: std.Log needs { std.Log, OsThread } {
+pub layer WithThread: std.Log needs { std.Log } {
     @inline
     fn enabled(level: std.log.Level, target: str) -> bool {
         std.Log.enabled(level, target)
     }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let tid = OsThread.current()
+        let tid = current_os_thread()
         std.Log.emit(level, target, ctx, msg, with_thread_field(fields, tid))
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let tid = OsThread.current()
+        let tid = current_os_thread()
         std.Log.begin_span(level, target, parent, name, with_thread_field(fields, tid))
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        let tid = OsThread.current()
+        let tid = current_os_thread()
         std.Log.end_span(move open, status, with_thread_field(fields, tid))
     }
 }
@@ -117,12 +97,12 @@ pub layer WithThread: std.Log needs { std.Log, OsThread } {
 /// `std.Log` layer that writes each event immediately from the calling thread in the format:
 /// `date-time | worker N | thread TID | message`
 ///
-/// The thread id is read here, when the entry is formatted, with `OsThread.current()`; the worker
+/// The thread id is read here, when the entry is formatted; the worker
 /// index comes from the event's `worker` field. The event is forwarded downstream with the
 /// `os_thread` field added, so a sink stacked below also records it.
 /// Wraps `needs { std.Log }` so it can be stacked with other sinks such as `log.File(...)`,
 /// `log.Stderr(...)`, `log.Ring(...)`, or `log.Filter(...)` in a `provide` block.
-pub layer LineLog: std.Log needs { std.Log, OsThread, std.sys.Stdio, std.sys.Clock } {
+pub layer LineLog: std.Log needs { std.Log, std.sys.Stdio, std.sys.Clock } {
     @inline
     fn enabled(level: std.log.Level, target: str) -> bool {
         let _ = level
@@ -131,7 +111,7 @@ pub layer LineLog: std.Log needs { std.Log, OsThread, std.sys.Stdio, std.sys.Clo
     }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let ts = std.time.format_rfc3339(std.sys.Clock.wall())
-        let os_tid = OsThread.current()
+        let os_tid = current_os_thread()
         let worker: u64 = 0
         let has_worker = false
         for f in fields {
@@ -146,22 +126,17 @@ pub layer LineLog: std.Log needs { std.Log, OsThread, std.sys.Stdio, std.sys.Clo
         std.Log.emit(level, target, ctx, msg, with_thread_field(fields, os_tid))
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let tid = OsThread.current()
+        let tid = current_os_thread()
         std.Log.begin_span(level, target, parent, name, with_thread_field(fields, tid))
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        let tid = OsThread.current()
+        let tid = current_os_thread()
         std.Log.end_span(move open, status, with_thread_field(fields, tid))
     }
 }
 
-/// Default setup for green programs: the OS thread pool, the default thread-id source
-/// (`OsThread.Runtime`, no FFI), and `LineLog` over `std.Log.Null`.
-/// Provide it once in `main`: `provide { green.Console, MyStepLayer(...) } { green.run(...) }`.
+/// Default setup for green programs: the OS thread pool and `LineLog` over `std.Log.Null`.
+/// Provide it once in `main`: `provide { green.Console, MyStepLayer(...) } { green.run_service(...) }`.
 /// To use another sink, do not use this bundle; provide the pieces you want instead, e.g.
 /// `std.tasks.PoolTasks, std.Log.Null, log.File(...), green.WithThread`.
-pub layer Console = { std.tasks.PoolTasks, OsThread.Runtime, std.Log.Null, LineLog }
-
-/// Like `Console`, but log lines show the real Linux kernel thread id (`gettid`).
-/// Providing it requires `allow_ffi: true` on the `green` dependency of the root package.
-pub layer ConsoleLinux = { std.tasks.PoolTasks, LinuxTid, OsThread.Linux, std.Log.Null, LineLog }
+pub layer Console = { std.tasks.PoolTasks, std.Log.Null, LineLog }

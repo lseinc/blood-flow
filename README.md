@@ -14,8 +14,8 @@ Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs
 ```
 workspace.blood                 members: pkg/**, examples
 pkg/green/
-  package.blood                 package "green" (declares gettid FFI for OsThread.Linux)
-  context.blood                 Cx, OsThread (Linux/Runtime), LinuxTid, Cx.log_*, WithThread, LineLog, Console, ConsoleLinux
+  package.blood                 package "green"
+  context.blood                 Cx, Cx.log_*, WithThread, LineLog, Console
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
   runtime_tests.blood
@@ -91,19 +91,15 @@ let report = provide { green.Console, ProcessItems(port) } {
 green.StatePort.release<Item>(move port)
 ```
 
-- `green.Console` is a composite layer: `std.tasks.PoolTasks`, `OsThread.Runtime`,
-  `std.Log.Null`, and `LineLog`. It needs no FFI, so the `green` dependency does not need
-  `allow_ffi: true`. Log lines then show `std.perf.thread_id()` as the thread id.
-- `green.ConsoleLinux` is the same bundle with `LinuxTid` and `OsThread.Linux`, so lines show
-  the real Linux kernel thread id. Providing it requires `allow_ffi: true` on the `green`
-  dependency. Making `OsThread.Linux` the default would impose that on every user, because the
-  root would materialize a layer that needs `LinuxTid`: "the program root materializes
-  `green.OsThread.Linux`, whose `needs` ask for `green.LinuxTid`, which the package's `caps`
-  do not grant (`.Ffi`)".
+- `green.Console` is a composite layer: `std.tasks.PoolTasks`, `std.Log.Null`, and `LineLog`.
 - The bundle cannot be installed by the library itself. A non-entry function may provide a layer
   only if it already holds that service: "cannot provide layer `std.tasks.PoolTasks` in a
   non-entry function without holding its service". So `main` provides the bundle.
-- The `StatePort` stays in `main` and is passed to the step layer. The port is generic over the
+- **`StatePort`** passes each task's own state between the runtime and the step layer. Before a
+  step, the runtime takes that task's state out of the task's slot and puts it in the port's slot
+  for the worker running the step; the layer reads and changes it with `StatePort.with(port, cx, ...)`,
+  and after the step the runtime puts it back. The port stays in `main` and is passed to the step
+  layer because it is generic over the
   task state type. `Cx` is not generic, a generic service (`service S<T>`) is
   `syntax_error: expected '{', found '<'`, and a generic service operation is
   `not_built_yet: service`, so nothing non-generic can hand the port or the state to the layer.
@@ -164,17 +160,18 @@ Every dispatched step receives a `green.Cx` populated by the runtime on the work
 structured fields `task`, `worker`, and `step`. `Cx` carries no thread id: thread ids are
 never stored, they are read when a log entry is created.
 
-`green.LineLog` is a `std.Log` layer (`needs { std.Log, OsThread, std.sys.Stdio, std.sys.Clock }`) that
+`green.LineLog` is a `std.Log` layer (`needs { std.Log, std.sys.Stdio, std.sys.Clock }`) that
 formats each event on the calling thread as `date-time | worker N | thread TID | message` and
 forwards it to the underlying `std.Log` layer. It takes the worker index from the event's `worker`
-field and reads the thread id itself with `OsThread.current()` while formatting the line. It also
+field and reads the thread id itself while formatting the line. It also
 adds `.Uint("os_thread", tid)` to the forwarded event.
 
-`green.WithThread` is a small `std.Log` layer (`needs { std.Log, OsThread }`) that does only that:
-it reads `OsThread.current()` on each `emit`, `begin_span`, and `end_span` and appends
+`green.WithThread` is a small `std.Log` layer (`needs { std.Log }`) that does only that:
+on each `emit`, `begin_span`, and `end_span` it appends
 `.Uint("os_thread", tid)` before forwarding. Use it when you do not want `LineLog`'s stdout lines
-but still want sinks such as `log.File` or an otel sink to record the thread id. `OsThread.Linux`
-reads Linux `gettid`; the default `OsThread.Runtime` uses `std.perf.thread_id()`.
+but still want sinks such as `log.File` or an otel sink to record the thread id.
+
+The thread id in every log line and `os_thread` field is the OS thread handle from Blood's runtime.
 
 #### Swapping logging backends via `provide`
 
@@ -187,8 +184,6 @@ Because task code only depends on `std.Log`, you can swap or stack any Blood `pk
 ```blood
 provide {
     std.tasks.PoolTasks,
-    green.LinuxTid,
-    green.OsThread.Linux,
     std.Log.Null,
     log.File(log.File.Config { path: "trace.jsonl", min_level: .Info }),
     green.WithThread,
@@ -242,9 +237,6 @@ fd numbers; the reactor never closes them.
 - A trait `GreenTask.step` cannot declare `needs` (Blood trait impls are strictly pure). Use the
   `green.TaskStep` service + `green.run_service` when task steps need `std.Log` or other
   shareable services.
-- `OsThread.Linux` uses Linux `gettid` FFI; packages providing `green.LinuxTid` must set
-  `allow_ffi: true` on their `green` dependency (or use `green.OsThread.Runtime` for a pure
-  fallback without FFI).
 - `flat_map` expands each value into a `Vec` when that value is pulled, rather than streaming a nested flow lazily.
 - Spawn while running works through `Handle.spawn`. If every task has already finished, the ready
   queue is closed and a late spawn is not picked up.

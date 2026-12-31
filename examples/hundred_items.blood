@@ -5,9 +5,8 @@
 /// logs it, and finishes. `green.Console` supplies the pool, thread-id source, and
 /// `LineLog` over `std.Log.Null`.
 ///
-/// For real Linux kernel thread ids use `green.ConsoleLinux` (needs `allow_ffi: true`
-/// on the `green` dependency). To log elsewhere, provide your own sink instead of
-/// `green.Console`, e.g. `std.tasks.PoolTasks, std.Log.Null, log.File(...), green.WithThread`.
+/// To log elsewhere, provide your own sink instead of `green.Console`, e.g.
+/// `std.tasks.PoolTasks, std.Log.Null, log.File(...), green.WithThread`.
 namespace examples.hundred_items
 
 @derive(Copy)
