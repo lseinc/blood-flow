@@ -1,0 +1,138 @@
+namespace green
+
+pub struct ScopeCaptured {
+    pub task: u64,
+    pub worker: u64,
+    pub step: u64,
+    pub os_thread: u64,
+    pub msg: str,
+}
+
+layer CaptureScopeLog(out: std.sync.Shared<std.sync.Mutex<Vec<ScopeCaptured>>>): std.Log needs { std.Log } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        let _ = level
+        let _ = target
+        true
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let task: u64 = 0
+        let worker: u64 = 0
+        let step: u64 = 0
+        let os_thread: u64 = 0
+        for f in fields {
+            match f {
+                .Uint(k, v) => {
+                    if k == "task" { task = v }
+                    else if k == "worker" { worker = v }
+                    else if k == "step" { step = v }
+                    else if k == "os_thread" { os_thread = v }
+                },
+                _ => (),
+            }
+        }
+        let rec = ScopeCaptured { task: task, worker: worker, step: step, os_thread: os_thread, msg: msg.clone() }
+        std.sync.Shared.with_mutex(out, { mut xs => xs.push(rec.clone()) })
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        std.Log.begin_span(level, target, parent, name, fields)
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        std.Log.end_span(move open, status, fields)
+    }
+}
+
+@derive(Copy)
+pub struct LogNumBody {}
+
+impl ScopeBody<u64> for LogNumBody {
+    fn call(b: Self, cx: Cx, n: u64, log: ScopeLog) -> DelayStep {
+        let _ = b
+        log.info(cx, "${n}")
+        DelayStep.Done
+    }
+}
+
+@derive(Copy)
+pub struct SilentDelayBody {}
+
+impl ScopeBody<u64> for SilentDelayBody {
+    fn call(b: Self, cx: Cx, n: u64, log: ScopeLog) -> DelayStep {
+        let _ = b
+        let _ = n
+        let _ = log
+        if cx.step == 1u64 {
+            delay(30i64)
+        } else {
+            DelayStep.Done
+        }
+    }
+}
+
+test "delay orders reverse countdown and clamps negative delays to 0" {
+    let logs = std.sync.Shared.new_mutex(Vec<ScopeCaptured>.new())
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, std.Log.Null, CaptureScopeLog(logs), WithThread } {
+        let sc = Scope.new<u64, LogNumBody>(4, LogNumBody {})
+        // i = 1..=6 with 250 - i*50 ms: i=5,6 clamp to 0 (immediate); i=4..1 wake at 50, 100, 150, 200 ms.
+        for i in 1u64..7u64 {
+            sc.launch_after(250i64 - (i.to_i64() * 50i64), i)
+        }
+        sc.join()
+    }
+    let msgs = std.sync.Shared.with_mutex(logs, { mut xs =>
+        let out: Vec<str> = []
+        for e in xs { out.push(e.msg.clone()) }
+        out
+    })
+    let valid_ctx = std.sync.Shared.with_mutex(logs, { mut xs =>
+        let ok = true
+        for e in xs {
+            if e.worker >= 4u64 || e.step == 0u64 || e.os_thread == 0u64 { ok = false }
+        }
+        ok
+    })
+    std.sync.Shared.release_mutex(move logs)
+    assert msgs.len() == 6u64 && valid_ctx
+    // Delayed tasks 4, 3, 2, 1 must finish last in reverse order.
+    assert msgs[2] == "4" && msgs[3] == "3" && msgs[4] == "2" && msgs[5] == "1"
+}
+
+test "non-blocking delay: 100 tasks with 1s delay on 2 workers finish in ~1s" {
+    let logs = std.sync.Shared.new_mutex(Vec<ScopeCaptured>.new())
+    let elapsed_ms = provide { std.sys.Clock.Live, std.tasks.PoolTasks, std.Log.Null, CaptureScopeLog(logs), WithThread } {
+        let t0 = std.sys.Clock.now()
+        let sc = Scope.new<u64, LogNumBody>(2, LogNumBody {})
+        for i in 0u64..100u64 {
+            sc.launch_after(1000i64, i)
+        }
+        sc.join()
+        (std.sys.Clock.now() - t0) / 1000000u64
+    }
+    let count = std.sync.Shared.with_mutex(logs, { mut xs => xs.len() })
+    std.sync.Shared.release_mutex(move logs)
+    assert count == 100u64
+    // Blocking 100 tasks on 2 threads would take ~50,000 ms; non-blocking takes ~1,000 ms.
+    assert elapsed_ms >= 900u64 && elapsed_ms < 2500u64
+}
+
+test "multi-step Scope.launch supports green.delay and silent-by-default runtime" {
+    let logs = std.sync.Shared.new_mutex(Vec<ScopeCaptured>.new())
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, std.Log.Null, CaptureScopeLog(logs), WithThread } {
+        let sc = Scope.new<u64, SilentDelayBody>(2, SilentDelayBody {})
+        for i in 0u64..5u64 {
+            sc.launch(i)
+        }
+        sc.join()
+    }
+    let count = std.sync.Shared.with_mutex(logs, { mut xs => xs.len() })
+    std.sync.Shared.release_mutex(move logs)
+    // Runtime never logs on its own.
+    assert count == 0u64
+}
+
+test "format_elapsed_ms pads milliseconds to three digits" {
+    assert format_elapsed_ms(0u64) == "0.000"
+    assert format_elapsed_ms(5u64) == "0.005"
+    assert format_elapsed_ms(42u64) == "0.042"
+    assert format_elapsed_ms(2701u64) == "2.701"
+}

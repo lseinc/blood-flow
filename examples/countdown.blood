@@ -1,0 +1,29 @@
+/// Kotlin coroutineScope / launch / delay countdown example in blood-flow.
+namespace examples.countdown
+
+@derive(Copy)
+pub struct Item { pub i: u64, pub start: u64 }
+
+@derive(Copy)
+pub struct Countdown {}
+
+impl green.ScopeBody<Item> for Countdown {
+    fn call(b: Self, cx: green.Cx, item: Item, log: green.ScopeLog) -> green.DelayStep {
+        let _ = b
+        log.info_after(cx, item.start, "Countdown: ${item.i}")
+        green.DelayStep.Done
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    provide { green.KotlinConsole } {
+        let sc = green.Scope.new<Item, Countdown>(4, Countdown {})
+        for i in 1u64..101u64 {
+            sc.launch_after(3000i64 - (i.to_i64() * 300i64), Item { i: i, start: start })
+        }
+        sc.join()
+        green.log_after(start, "Liftoff!")
+    }
+    0
+}

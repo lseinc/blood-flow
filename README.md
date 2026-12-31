@@ -48,11 +48,13 @@ Note: stock Blood 0.0.28 rejects fn-pointer Flow pipelines with `no impl of Shar
 workspace.blood                 members: pkg/**, examples
 pkg/green/
   package.blood                 package "green"
-  context.blood                 Cx, Cx.log_*, WithThread, LineLog, Console
+  context.blood                 Cx, Cx.log_*, WithThread, LineLog, ThreadElapsedLog, Console, KotlinConsole
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
+  scope.blood                   Scope, ScopeBody, ScopeLog, DelayStep, non-blocking delay
   runtime_tests.blood
   service_tests.blood
+  scope_tests.blood
   reactor/
     reactor.blood               Reactor, Waiter, poll_once, wait, reactive read / write
     poller.blood                PollerThread and run_green_io
@@ -66,6 +68,8 @@ examples/
   package.blood                 package "examples"
   green_flow.blood              runnable flow demo (default binary)
   hundred_items.blood           100 concurrent green tasks logging live via std.Log
+  hundred_items_fn.blood        100 items through a fn-pointer Flow on 4 workers
+  countdown.blood               Kotlin coroutineScope/launch/delay 100-task countdown (~2.7s on 4 workers)
 ```
 
 ## Build and test
@@ -88,6 +92,25 @@ Build and run the flow demo:
 
 ```sh
 cd examples && blood build && ./green_flow
+```
+
+Build and run the Kotlin-style 100-task countdown demo (non-blocking `Scope` + `delay`):
+
+```sh
+./tools/patched-blood.sh build examples.countdown.main -o /tmp/countdown && /tmp/countdown
+```
+
+Launches 100 green tasks on a 4-worker pool with `delay(3000 - i * 300)` ms (`i >= 10` clamp to 0
+and complete immediately; tasks `9..1` wake at 0.3s..2.7s in reverse order without blocking any OS
+worker thread), then logs `Liftoff!` from `main` under `green.KotlinConsole`:
+
+```
+Countdown: 10 (on worker 0, thread 139886084421248) after 0.000s
+...
+Countdown: 9 (on worker 3, thread 139886095903104) after 0.300s
+...
+Countdown: 1 (on worker 3, thread 139886095903104) after 2.700s
+Liftoff! (on main, thread 139886095903104) after 2.702s
 ```
 
 Build and run the 100-item green-thread tracing demo:

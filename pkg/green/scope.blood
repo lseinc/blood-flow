@@ -1,0 +1,347 @@
+/// Structured concurrency `Scope` with non-blocking green-thread `delay`.
+///
+/// `Scope<T, B>` launches green tasks onto a configurable OS worker pool (`pool_size`, e.g. 4)
+/// and waits until every task completes.
+///
+/// When a task returns `green.delay(ms)` (or is launched via `Scope.launch_after(ms, state)`),
+/// `ms <= 0` is clamped to 0 (immediate re-enqueue). For `ms > 0`, the task is parked in the
+/// scope's timer queue with deadline `Clock.now() + ms * 1_000_000` and its OS worker thread
+/// is immediately freed to run other ready tasks. A single dedicated timer driver wakes
+/// expired tasks back onto the ready queue — worker OS threads never sleep.
+///
+/// Silent by default: the runtime never logs on its own. User task bodies receive `Cx` and
+/// `ScopeLog`; records queued into `ScopeLog` are drained through `std.Log` live on the
+/// executing worker thread so `WithThread` / `ThreadElapsedLog` reads the OS thread handle
+/// at emit time (never stored in `Cx` or records).
+namespace green
+
+/// Outcome of one step of a `Scope` green task.
+@derive(Copy)
+pub enum DelayStep {
+    Done,
+    Yield,
+    Delay { ms: i64 },
+}
+
+/// Non-blocking green-thread delay in milliseconds. Values `<= 0` are clamped to `0`.
+pub fn delay(ms: i64) -> DelayStep {
+    if ms <= 0i64 {
+        DelayStep.Delay { ms: 0i64 }
+    } else {
+        DelayStep.Delay { ms: ms }
+    }
+}
+
+/// Log record staged by user task code inside a `Scope` and drained live on the worker thread.
+/// Does NOT store an OS thread id — `std.Log` layers read `current_os_thread()` at emit time.
+pub struct ScopeLogRecord {
+    pub id: u64,
+    pub worker: u64,
+    pub step: u64,
+    pub has_start: bool,
+    pub start_ns: u64,
+    pub msg: str,
+}
+
+/// User-facing logger handle passed to `Scope` task bodies.
+pub struct ScopeLog {
+    pub ch: std.sync.Shared<std.sync.Mutex<std.sync.Channel<ScopeLogRecord>>>,
+}
+
+/// Creates a new `ScopeLog` queue.
+pub fn ScopeLog.new() -> ScopeLog {
+    ScopeLog { ch: std.sync.Shared.new_mutex(std.sync.Channel<ScopeLogRecord>.unbounded()) }
+}
+
+/// Releases a `ScopeLog` handle.
+pub fn ScopeLog.release(move log: ScopeLog) {
+    std.sync.Shared.release_mutex_with(move log.ch, { move c => let _ = std.sync.Channel.into_vec(move c) })
+}
+
+/// Queues an info log entry carrying `cx` (`task`, `worker`, `step`).
+pub fn ScopeLog.info(log: ScopeLog, cx: Cx, msg: str) {
+    let rec = ScopeLogRecord {
+        id: cx.id,
+        worker: cx.worker,
+        step: cx.step,
+        has_start: false,
+        start_ns: 0u64,
+        msg: msg.clone(),
+    }
+    std.sync.Shared.with_mutex(log.ch, { mut c => let _ = c.try_send(move rec) })
+}
+
+/// Queues an info log entry carrying `cx` and `start_ns` so `ThreadElapsedLog` formats
+/// `"<msg> (on worker N, thread TID) after X.XXXs"`.
+pub fn ScopeLog.info_after(log: ScopeLog, cx: Cx, start_ns: u64, msg: str) {
+    let rec = ScopeLogRecord {
+        id: cx.id,
+        worker: cx.worker,
+        step: cx.step,
+        has_start: true,
+        start_ns: start_ns,
+        msg: msg.clone(),
+    }
+    std.sync.Shared.with_mutex(log.ch, { mut c => let _ = c.try_send(move rec) })
+}
+
+/// Drains pending user log records through `std.Log` on the calling OS thread.
+pub fn ScopeLog.drain(log: ScopeLog) needs { std.Log, std.sys.Clock } {
+    loop {
+        let got = std.sync.Shared.with_mutex(log.ch, { mut c =>
+            match c.try_recv() {
+                .Ok(r) => Option.Some(move r),
+                .Err(_) => Option<ScopeLogRecord>.None,
+            }
+        })
+        match move got {
+            .None => break,
+            .Some(r) => {
+                if r.has_start {
+                    let now = std.sys.Clock.now()
+                    let elapsed_ms = if now >= r.start_ns { (now - r.start_ns) / 1000000u64 } else { 0u64 }
+                    std.Log.emit(
+                        std.log.Level.Info,
+                        "green",
+                        Option<std.log.SpanContext>.None,
+                        r.msg,
+                        [
+                            std.log.Field.Uint("task", r.id),
+                            std.log.Field.Uint("worker", r.worker),
+                            std.log.Field.Uint("step", r.step),
+                            std.log.Field.Uint("elapsed_ms", elapsed_ms),
+                        ],
+                    )
+                } else {
+                    std.Log.emit(
+                        std.log.Level.Info,
+                        "green",
+                        Option<std.log.SpanContext>.None,
+                        r.msg,
+                        [
+                            std.log.Field.Uint("task", r.id),
+                            std.log.Field.Uint("worker", r.worker),
+                            std.log.Field.Uint("step", r.step),
+                        ],
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Task body trait run for each task in a `Scope<T, B>`.
+pub trait ScopeBody<T> {
+    fn call(b: Self, cx: Cx, state: T, log: ScopeLog) -> DelayStep
+}
+
+@derive(Copy)
+priv struct TimerEntry {
+    pub id: u64,
+    pub deadline_ns: u64,
+}
+
+@derive(Copy)
+priv struct TaskState<T> {
+    pub state: Option<T>,
+    pub init_delay_ms: i64,
+    pub steps: u64,
+    pub delayed: bool,
+    pub done: bool,
+}
+
+/// Structured concurrency scope holding tasks to run on `pool_size` OS workers.
+pub struct Scope<T, B> {
+    pub pool_size: u64,
+    pub body: B,
+    priv states: Vec<T>,
+    priv init_delays: Vec<i64>,
+}
+
+/// Creates a new scope configured to run `body` on `pool_size` worker OS threads (at least 1).
+pub fn Scope.new<T, B>(pool_size: u64, move body: B) -> Scope<T, B> {
+    let w = if pool_size == 0u64 { 1u64 } else { pool_size }
+    Scope<T, B> { pool_size: w, body: move body, states: [], init_delays: [] }
+}
+
+/// Launches a task with initial `state`.
+pub fn Scope.launch<T, B>(mut sc: Scope<T, B>, move state: T) {
+    sc.states.push(move state)
+    sc.init_delays.push(0i64)
+}
+
+/// Launches a task that suspends non-blockingly for `delay_ms` milliseconds (clamped to 0
+/// when `<= 0`) before running `body`.
+pub fn Scope.launch_after<T, B>(mut sc: Scope<T, B>, delay_ms: i64, move state: T) {
+    let clamped = if delay_ms <= 0i64 { 0i64 } else { delay_ms }
+    sc.states.push(move state)
+    sc.init_delays.push(clamped)
+}
+
+priv fn drop_opt<T>(move o: Option<T>) {
+    match move o {
+        .None => (),
+        .Some(_) => (),
+    }
+}
+
+priv fn new_task_state<T: std.Storable>(move s: T, init_delay_ms: i64) -> std.sync.Shared<std.sync.Mutex<TaskState<T>>> {
+    std.sync.Shared.new_mutex(TaskState<T> {
+        state: Option.Some(move s),
+        init_delay_ms: init_delay_ms,
+        steps: 0u64,
+        delayed: false,
+        done: false,
+    })
+}
+
+priv fn build_table<T: std.Storable>(
+    move states: Vec<T>,
+    delays: Vec<i64>,
+) -> std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.Mutex<TaskState<T>>>>>> {
+    let tvec: Vec<std.sync.Shared<std.sync.Mutex<TaskState<T>>>> = std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<TaskState<T>>>>()
+    let idx: u64 = 0u64
+    std.Vec.drain_with(move states, { move s =>
+        let d = delays[idx]
+        idx += 1u64
+        let slot = new_task_state<T>(move s, d)
+        std.Vec.push_linear(mut tvec, move slot)
+    })
+    std.sync.Shared.new_mutex(move tvec)
+}
+
+priv fn run_timer_driver(
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+    timers: std.sync.Shared<std.sync.Mutex<Vec<TimerEntry>>>,
+    ready: std.sync.Shared<std.sync.Channel<u64>>,
+) needs { std.sys.Clock } {
+    loop {
+        let rem = std.sync.Shared.with(live, { a => a.load(std.sync.Ordering.Acquire) })
+        if rem == 0u64 { break }
+        let now = std.sys.Clock.now()
+        let (due, next_wait_ns) = std.sync.Shared.with_mutex(timers, { mut ts =>
+            let expired: Vec<u64> = []
+            let keep: Vec<TimerEntry> = []
+            let min_rem = 2000000u64
+            for e in ts {
+                if e.deadline_ns <= now {
+                    expired.push(e.id)
+                } else {
+                    let d = e.deadline_ns - now
+                    if d < min_rem { min_rem = d }
+                    keep.push(e)
+                }
+            }
+            ts = keep
+            (expired, min_rem)
+        })
+        for id in due {
+            std.sync.Shared.with(ready, { ch => let _ = ch.try_send(id) })
+        }
+        if std.sync.Shared.with(live, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: next_wait_ns.to_i64() })
+    }
+}
+
+/// Runs all launched tasks on `sc.pool_size` OS workers and waits until every task finishes.
+pub fn Scope.join<T: std.Portable + std.Storable, B: ScopeBody<T> + std.Shareable>(move sc: Scope<T, B>) needs { std.tasks.Tasks, std.sys.Clock, std.Log } {
+    let w = sc.pool_size
+    let states = std.mem.replace(mut sc.states, [])
+    let delays = std.mem.replace(mut sc.init_delays, [])
+    let body = sc.body
+    let count = states.len()
+    let ready = std.sync.Shared.new(std.sync.Channel<u64>.unbounded())
+    for i in 0..count { std.sync.Shared.with(ready, { ch => let _ = ch.try_send(i) }) }
+    if count == 0u64 { std.sync.Shared.with(ready, { ch => std.sync.Channel.close(ch) }) }
+    let live = std.sync.Shared.new(std.sync.Atomic.new(count))
+    let timers = std.sync.Shared.new_mutex(Vec<TimerEntry>.new())
+    let log_buf = std.sync.Shared.new_mutex(std.sync.Channel<ScopeLogRecord>.unbounded())
+    let table = build_table<T>(move states, delays)
+
+    // Arms 0..w-1 are the w worker threads (never sleep); arm w is the dedicated timer driver.
+    scope {
+        let total = w + 1u64
+        std.tasks.for_n_unordered(total, total) { arm =>
+            if arm == w {
+                run_timer_driver(live, timers, ready)
+            } else {
+                let logs = ScopeLog { ch: std.sync.Shared.share(log_buf) }
+                loop {
+                    let got = std.sync.Shared.with(ready, { ch => match try ch.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
+                    match got {
+                        .None => break,
+                        .Some(id) => {
+                            let slot = std.sync.Shared.with_mutex(table, { mut ts => std.sync.Shared.share(ts[id]) })
+                            let (lent, step_num, init_delay, already_delayed) = std.sync.Shared.with_mutex(slot, { mut st =>
+                                if st.done {
+                                    (Option<T>.None, st.steps, st.init_delay_ms, st.delayed)
+                                } else {
+                                    st.steps += 1u64
+                                    (std.Option.take(mut st.state), st.steps, st.init_delay_ms, st.delayed)
+                                }
+                            })
+                            match move lent {
+                                .None => (),
+                                .Some(cur_state) => {
+                                    let cx = Cx { id: id, worker: arm, step: step_num }
+                                    let (outcome, set_delayed) = if !already_delayed && init_delay > 0i64 {
+                                        (DelayStep.Delay { ms: init_delay }, true)
+                                    } else {
+                                        (body.call(cx, cur_state, logs), already_delayed)
+                                    }
+                                    ScopeLog.drain(logs)
+                                    let finished = match outcome { .Done => true, _ => false }
+                                    let put_back = Option.Some(move cur_state)
+                                    std.sync.Shared.with_mutex(slot, { mut st =>
+                                        let old = std.mem.replace(mut st.state, move put_back)
+                                        drop_opt(move old)
+                                        st.delayed = set_delayed
+                                        if finished {
+                                            st.done = true
+                                            let old2 = std.mem.replace(mut st.state, Option<T>.None)
+                                            drop_opt(move old2)
+                                        }
+                                    })
+                                    match outcome {
+                                        .Done => {
+                                            let prev = std.sync.Shared.with(live, { a => a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+                                            if prev == 1u64 {
+                                                std.sync.Shared.with(ready, { ch => std.sync.Channel.close(ch) })
+                                            }
+                                        },
+                                        .Yield => {
+                                            std.sync.Shared.with(ready, { ch => let _ = ch.try_send(id) })
+                                        },
+                                        .Delay { ms } => {
+                                            if ms <= 0i64 {
+                                                std.sync.Shared.with(ready, { ch => let _ = ch.try_send(id) })
+                                            } else {
+                                                let deadline = std.sys.Clock.now() + (ms.to_u64() * 1000000u64)
+                                                std.sync.Shared.with_mutex(timers, { mut ts =>
+                                                    ts.push(TimerEntry { id: id, deadline_ns: deadline })
+                                                })
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                            std.sync.Shared.release_mutex(move slot)
+                        },
+                    }
+                }
+                ScopeLog.release(move logs)
+            }
+        }
+    }
+
+    let final_logs = ScopeLog { ch: std.sync.Shared.share(log_buf) }
+    ScopeLog.drain(final_logs)
+    ScopeLog.release(move final_logs)
+    std.sync.Shared.release_mutex_with(move log_buf, { move ch => let _ = std.sync.Channel.into_vec(move ch) })
+    std.sync.Shared.release_mutex_with(move table, { move ts =>
+        std.Vec.drain_with(move ts, { move sl => std.sync.Shared.release_mutex(move sl) })
+    })
+    std.sync.Shared.release_mutex(move timers)
+    std.sync.Shared.release_with(move ready, { move ch => let _ = std.sync.Channel.into_vec(move ch) })
+    std.sync.Shared.release_with(move live, { move a => let _ = std.sync.Atomic.into_inner(move a) })
+}
