@@ -17,7 +17,7 @@ pkg/green/
   package.blood                 package "green" (declares gettid FFI for OsThread.Linux)
   context.blood                 Cx, OsThread (Linux/Runtime), LinuxTid, Cx.log_*, LineLog
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
-  service.blood                 TaskStep service, run_service, ServiceReport, WorkerStat
+  service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
   runtime_tests.blood
   service_tests.blood
   reactor/
@@ -63,17 +63,18 @@ Build and run the 100-item green-thread tracing demo:
 cd examples && blood build examples.hundred_items.main -o hundred_items && ./hundred_items
 ```
 
-The second demo processes 100 items as green tasks on a pool of 4 workers. Each item runs two
-steps: step 1 logs and yields back to the shared ready queue so tasks interleave and migrate across
-workers; step 2 computes the doubled value, logs it, and finishes. Every log line is emitted
+The second demo runs 100 green tasks on a pool of 4 workers. Each task owns its own state,
+`Item { item, value }`. Step 1 logs and yields back to the shared ready queue so tasks interleave
+and migrate across workers; step 2 computes `value = item * 2`, logs it, and finishes. The final
+states come back in `report.states`. Every log line is emitted
 immediately from the worker thread running the step through Blood's `std.Log` service using the
 default `green.LineLog` format:
 
 ```
-2026-12-31T04:34:27.667738758Z | worker 3 | thread 110624 | item 94 value 188
-2026-12-31T04:34:27.667741211Z | worker 1 | thread 110627 | item 97 value 194
-2026-12-31T04:34:27.667739429Z | worker 0 | thread 110626 | item 95 value 190
-2026-12-31T04:34:27.667740414Z | worker 2 | thread 110628 | item 96 value 192
+2026-12-31T04:48:43.846978382Z | worker 1 | thread 119978 | item 96 value 192
+2026-12-31T04:48:43.84697919Z | worker 2 | thread 119979 | item 97 value 194
+2026-12-31T04:48:43.846981517Z | worker 1 | thread 119978 | item 95 value 190
+2026-12-31T04:48:43.846988957Z | worker 2 | thread 119979 | item 99 value 198
 ```
 
 A summary at the end shows total steps, migrations across workers, and per-worker thread/step counts.
@@ -92,7 +93,18 @@ Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS thr
   strictly pure and cannot declare `needs`. To let task code call `std.Log` (or other shareable
   services) directly from the worker thread running the step, `green.TaskStep` is a `shareable
   service { fn step(cx: Cx) -> Step; }`. User code implements a `layer` with `needs { std.Log }`
-  and runs it with `green.run_service(pool_size, count)`.
+  and runs it with `green.run_service<T>(pool_size, move tasks, port)`.
+- **Per-task state on the service path.** Each value in `tasks` becomes one green task that owns
+  that value. The runtime keeps it in the task's slot and, before each step, lends it to the
+  `StatePort<T>` slot of the worker running the step. The step layer holds the same port and
+  reaches the state with `StatePort.with(port, { mut s => ... })`, which finds the calling worker
+  by its runtime thread id. Changes persist across `Yield` steps, and the final states are
+  returned in `ServiceReport.states` in task-id order. `cx.id` is only an opaque tracing id.
+  A step can start another task with `StatePort.spawn(port, move state)`.
+- **Why a port instead of `TaskStep<T>`.** Blood 0.0.28 cannot declare a generic service
+  (`pub shareable service TaskStep<T>` is `syntax_error: expected '{', found '<'`) or a generic
+  service operation (`fn step<T>(mut state: T, cx: Cx)` is `not_built_yet: service`), and a
+  service operation takes no type arguments. So `step` cannot receive `mut state: T` directly.
 - Both runners start exactly `pool_size` worker threads with one
   `std.tasks.for_n_unordered(pool_size, pool_size)`. There is no `fork` per task.
 - The ready queue is a shared `Channel<u64>` of task ids. A worker receives an id, steps that
@@ -140,9 +152,9 @@ provide {
     green.OsThread.Linux,
     std.Log.Null,
     log.File(log.File.Config { path: "trace.jsonl", min_level: .Info }),
-    ProcessItems(items),
+    ProcessItems(port),
 } {
-    green.run_service(4, 100)
+    green.run_service<Item>(4, move tasks, port)
 }
 ```
 

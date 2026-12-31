@@ -1,34 +1,41 @@
 /// Demo: 100 green tasks on 4 OS worker threads logging immediately via std.Log.
 ///
-/// Each task runs two steps: step 1 logs and yields back to the shared ready
-/// queue so tasks interleave and migrate across workers; step 2 computes the
-/// doubled value, logs it, and finishes. Every log call happens directly on the
-/// worker thread running the step, carrying the worker index, real OS thread
-/// id (gettid), task id, and step number from green.Cx.
+/// Each task owns its item: step 1 logs and yields back to the shared ready queue
+/// so tasks interleave and migrate across workers; step 2 computes value = item * 2,
+/// logs it, and finishes. Every log call happens directly on the worker thread
+/// running the step, and the task reaches its own state through the StatePort.
 ///
 /// Swap the sink at the `provide` boundary — e.g. replace `green.LineLog` with
 /// `log.File(...)` or `log.Stderr(...)` without touching task code.
 namespace examples.hundred_items
 
-/// Per-item task step layer. Because `green.TaskStep` is a shareable service,
-/// this layer declares `needs { std.Log }` and logs immediately on the worker.
-layer ProcessItems(items: Vec<u64>): green.TaskStep needs { std.Log } {
+@derive(Copy)
+pub struct Item {
+    pub item: u64,
+    pub value: u64,
+}
+
+/// Step layer. Because `green.TaskStep` is a shareable service, this layer declares
+/// `needs { std.Log }` and logs immediately on the worker.
+layer ProcessItems(port: green.StatePort<Item>): green.TaskStep needs { std.Log } {
     fn step(cx: green.Cx) -> green.Step {
-        let idx = cx.id
-        if cx.step == 1 {
-            cx.log_info("item ${idx} start")
-            green.Step.Yield
-        } else {
-            let value = items[idx] * 2
-            cx.log_info("item ${idx} value ${value}")
-            green.Step.Done
-        }
+        green.StatePort.with<Item, green.Step>(port, { mut s =>
+            if cx.step == 1 {
+                cx.log_info("item ${s.item} start")
+                green.Step.Yield
+            } else {
+                s.value = s.item * 2
+                cx.log_info("item ${s.item} value ${s.value}")
+                green.Step.Done
+            }
+        })
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
-    let items: Vec<u64> = []
-    for i in 0..100 { items.push(i) }
+    let tasks: Vec<Item> = []
+    for i in 0..100 { tasks.push(Item { item: i, value: 0 }) }
+    let port = green.StatePort.new<Item>(4)
 
     let report = provide {
         std.tasks.PoolTasks,
@@ -36,14 +43,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         green.OsThread.Linux,
         std.Log.Null,
         green.LineLog,
-        ProcessItems(items),
+        ProcessItems(port),
     } {
-        green.run_service(4, 100)
+        green.run_service<Item>(4, move tasks, port)
     }
 
-    let summary = "\nsummary: ${report.tasks} items, ${report.steps} steps, ${report.migrated} migrated across ${report.workers_used}/${report.pool_size} workers\n"
+    let sum = 0
+    for s in report.states { sum += s.value }
+    let summary = "\nsummary: ${report.tasks} tasks, ${report.steps} steps, ${report.migrated} migrated across ${report.workers_used}/${report.pool_size} workers, sum of values ${sum}\n"
     for w in report.worker_stats {
-        summary = "${summary}  worker ${w.worker}: thread ${w.os_thread} (rt ${w.runtime_thread}), ${w.steps} steps, ${w.tasks_touched} touched, ${w.tasks_finished} finished\n"
+        summary = "${summary}  worker ${w.worker}: thread ${w.os_thread} (rt ${w.runtime_thread}), ${w.steps} steps, ${w.tasks_touched} tasks touched, ${w.tasks_finished} tasks finished\n"
     }
+    green.StatePort.release<Item>(move port)
     match try std.sys.Stdio.write_out(summary) { .Ok(()) => 0, .Err(_) => 1 }
 }

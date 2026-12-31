@@ -53,23 +53,43 @@ layer CaptureLog(events: std.sync.Shared<std.sync.Mutex<Vec<CapturedEvent>>>): s
     }
 }
 
-layer MultiStepLogger(steps_per_task: u64): TaskStep needs { std.Log } {
+/// Task state owned by each green task.
+@derive(Copy)
+pub struct Tally {
+    pub start: u64,
+    pub count: u64,
+    pub seen_steps: u64,
+}
+
+/// Adds 1 to its own `count` on every step and finishes after `steps_per_task` steps.
+layer Counting(port: StatePort<Tally>, steps_per_task: u64): TaskStep needs { std.Log } {
     fn step(cx: Cx) -> Step {
-        cx.log_info("task ${cx.id} step ${cx.step}")
-        if cx.step >= steps_per_task { Step.Done } else { Step.Yield }
+        StatePort.with<Tally, Step>(port, { mut s =>
+            s.count += 1
+            s.seen_steps = cx.step
+            cx.log_info("task ${cx.id} count ${s.count}")
+            if cx.step >= steps_per_task { Step.Done } else { Step.Yield }
+        })
     }
+}
+
+fn tallies(n: u64) -> Vec<Tally> {
+    let v: Vec<Tally> = []
+    for i in 0..n { v.push(Tally { start: i, count: 0, seen_steps: 0 }) }
+    v
 }
 
 test "run_service logs immediately from workers with cx fields" {
     let events = std.sync.Shared.new_mutex(Vec<CapturedEvent>.new())
+    let port = StatePort.new<Tally>(4)
     let r = provide {
         std.tasks.PoolTasks,
         OsThread.Runtime,
         std.Log.Null,
         CaptureLog(events),
-        MultiStepLogger(3),
+        Counting(port, 3),
     } {
-        run_service(4, 16)
+        run_service<Tally>(4, tallies(16), port)
     }
     assert r.tasks == 16
     assert r.steps == 48
@@ -95,18 +115,83 @@ test "run_service logs immediately from workers with cx fields" {
     })
     assert all_valid
     std.sync.Shared.release_mutex(move events)
+
+    assert r.states.len() == 16
+    let persisted = true
+    for i in 0..r.states.len() {
+        let s = r.states[i]
+        if s.start != i || s.count != 3 || s.seen_steps != 3 { persisted = false }
+    }
+    assert persisted
+    StatePort.release<Tally>(move port)
 }
 
-test "run_service with std.Log.Null" {
+test "run_service with std.Log.Null returns final task states" {
+    let port = StatePort.new<Tally>(2)
     let r = provide {
         std.tasks.PoolTasks,
         OsThread.Runtime,
         std.Log.Null,
-        MultiStepLogger(2),
+        Counting(port, 2),
     } {
-        run_service(2, 6)
+        run_service<Tally>(2, tallies(6), port)
     }
     assert r.tasks == 6
     assert r.steps == 12
     assert r.worker_stats.len() == 2
+    assert r.states.len() == 6
+    let ok = true
+    for s in r.states { if s.count != 2 { ok = false } }
+    assert ok
+    StatePort.release<Tally>(move port)
+}
+
+/// Spawns one extra task from the first step of task state 0.
+layer Spawner(port: StatePort<Tally>): TaskStep {
+    fn step(cx: Cx) -> Step {
+        StatePort.with<Tally, Step>(port, { mut s =>
+            if cx.step == 1 && s.start == 0 {
+                StatePort.spawn<Tally>(port, Tally { start: 100, count: 0, seen_steps: 0 })
+            }
+            s.count += 1
+            if cx.step >= 2 { Step.Done } else { Step.Yield }
+        })
+    }
+}
+
+test "a step can spawn a new task that owns its own state" {
+    let port = StatePort.new<Tally>(2)
+    let r = provide {
+        std.tasks.PoolTasks,
+        OsThread.Runtime,
+        Spawner(port),
+    } {
+        run_service<Tally>(2, tallies(3), port)
+    }
+    assert r.tasks == 4
+    assert r.states.len() == 4
+    assert r.steps == 8
+    let spawned_ok = false
+    for s in r.states {
+        assert s.count == 2
+        if s.start == 100 { spawned_ok = true }
+    }
+    assert spawned_ok
+    StatePort.release<Tally>(move port)
+}
+
+test "run_service with no tasks returns an empty report" {
+    let port = StatePort.new<Tally>(2)
+    let r = provide {
+        std.tasks.PoolTasks,
+        OsThread.Runtime,
+        std.Log.Null,
+        Counting(port, 2),
+    } {
+        run_service<Tally>(2, tallies(0), port)
+    }
+    assert r.tasks == 0
+    assert r.steps == 0
+    assert r.states.len() == 0
+    StatePort.release<Tally>(move port)
 }
