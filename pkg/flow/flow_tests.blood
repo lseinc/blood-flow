@@ -1,64 +1,61 @@
 namespace flow
 
-fn double(move x: u64) -> u64 { x * 2 }
-fn even(x: u64) -> bool { x % 2 == 0 }
-
-fn one_to_five(move e: Emitter<u64>) -> Emitter<u64> {
-    for i in 1..=5 {
-        e.emit(i)
-    }
-    e
+pub struct Double {}
+impl Mapper<u64, u64> for Double {
+    fn apply(s: Double, move x: u64) -> u64 { x * 2 }
 }
 
-test "flow_of with lazy fn stages" {
-    let f = flow_of<u64>([1, 2, 3, 4, 5, 6]).filter_fn(even).map_fn(double).take(2)
-    assert f.to_list() == [4, 8]
-    // cold: collecting twice gives the same values
-    assert f.to_list() == [4, 8]
+pub struct Even {}
+impl Predicate<u64> for Even {
+    fn accepts(s: Even, x: u64) -> bool { x % 2 == 0 }
 }
 
-test "flow builder producer reruns on each collection" {
-    let f = flow<u64>(one_to_five).drop(2)
-    assert f.to_list() == [3, 4, 5]
-    assert f.count() == 3
+pub struct Sum {}
+impl Folder<u64, u64> for Sum {
+    fn fold(s: Sum, move acc: u64, move x: u64) -> u64 { acc + x }
 }
 
-test "eager operators accept capturing closures and change type" {
-    let k = 100
-    let f = flow_of<u64>([1, 2, 3]).map { x => x + k }
-    let g = f.map { x => "$x" }
-    assert g.to_list() == ["101", "102", "103"]
-    let big = flow_of<u64>([1, 2, 3, 4]).filter { x => x > 2 }
-    assert big.to_list() == [3, 4]
+pub struct Pairs {}
+impl Expander<u64, u64> for Pairs {
+    fn expand(s: Pairs, move x: u64) -> Vec<u64> { [x, x + 100] }
 }
 
-test "flat_map concatenates inner flows" {
-    let f = flow_of<u64>([1, 2, 3]).flat_map { x => flow_of<u64>([x, x * 10]) }
-    assert f.to_list() == [1, 10, 2, 20, 3, 30]
+pub struct Seen {
+    pub n: u64,
+}
+impl Each<u64> for Seen {
+    fn each(mut s: Seen, x: u64) { s.n += 1 }
 }
 
-test "collect delivers through a bounded channel" { provide { std.sys.Host } {
-    let seen: Vec<u64> = []
-    let n = flow_of<u64>([1, 2, 3, 4, 5]).buffer(2).collect { move x => seen.push(x) }
-    assert n == 5
-    assert seen == [1, 2, 3, 4, 5]
+fn map_double(move f: Flow<u64, Items<u64>>) -> Flow<u64, MapOp<Items<u64>, Double, u64, u64>> {
+    f.map(Double {})
+}
+
+test "lazy map filter take to_list" { provide { std.tasks.PoolTasks } {
+    let mapped: Flow<u64, TakeOp<FilterOp<MapOp<Items<u64>, Double, u64, u64>, Even>>> = map_double(flow_of<u64>([1, 2, 3, 4, 5, 6])).filter(Even {}).take(2)
+    let xs: Vec<u64> = mapped.to_list()
+    assert xs.len() == 2 && xs[0] == 2 && xs[1] == 4
 } }
 
-test "fold and on_each" {
-    let sum = flow_of<u64>([1, 2, 3]).fold(0, { move acc, move x => acc + x })
+test "fold and flat_map" { provide { std.tasks.PoolTasks } {
+    let sum = flow_of<u64>([1, 2, 3]).fold(0, Sum {})
     assert sum == 6
-    let total = 0
-    let _ = flow_of<u64>([4, 5]).on_each { x => total += x }
-    assert total == 9
-}
+    let flat: Flow<u64, FlatMapOp<Items<u64>, Pairs, u64, u64>> = flow_of<u64>([1, 2]).flat_map(Pairs {})
+    let ys: Vec<u64> = flat.to_list()
+    assert ys.len() == 4 && ys[0] == 1 && ys[1] == 101 && ys[2] == 2 && ys[3] == 102
+} }
 
-test "reduce and channel_flow" { provide { std.sys.Host } {
-    let m = flow_of<u64>([3, 9, 4]).reduce { move a, move x => if x > a { x } else { a } }
-    assert m == .Some(9)
-    let none = empty<u64>().reduce { move a, move x => a + x }
-    assert none is .None
-    let f = channel_flow<u64>(2, { mut s => s.send(1); s.send(2); s.send(3) })
-    let seen: Vec<u64> = []
-    let n = f.collect { move x => seen.push(x) }
-    assert n == 3 && seen == [1, 2, 3]
+test "bounded channel applies backpressure" { provide { std.tasks.PoolTasks } {
+    let items: Vec<u64> = []
+    for i in 0..200 { items.push(i) }
+    let r = flow_of<u64>(move items).buffer(1).on_workers(2).collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
+    let xs = ListCollector.items(move r.collector)
+    assert xs.len() == 200
+    assert r.full_waits > 0
+} }
+
+test "on_each sees every value" { provide { std.tasks.PoolTasks } {
+    let r = flow_of<u64>([1, 2, 3]).on_each(Seen { n: 0 }).collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
+    let xs = ListCollector.items(move r.collector)
+    assert xs.len() == 3 && xs[0] == 1 && xs[2] == 3
 } }

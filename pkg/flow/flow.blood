@@ -1,325 +1,450 @@
-/// Cold Flow-style streams inspired by Kotlin Flow.
+/// Cold Flow-style streams inspired by Kotlin Flow, built on trait-based green tasks.
 ///
-/// A `Flow<T>` records how to produce its values: a source (a list of values, or a capture-free
-/// producer `fn`) plus a pipeline of operators. Nothing runs until a terminal operator
-/// (`collect`, `to_list`, `fold`, ...) is called, and every terminal call runs the pipeline again
-/// from the source, which is Kotlin's cold-flow behaviour.
+/// A flow is a lazy pipeline value: a source plus operator structs. Nothing runs until a terminal
+/// operator (`collect`, `to_list`, `fold`) is called, and each terminal call runs the pipeline again.
 ///
-/// Language constraint: Blood closures that capture cannot be stored (only capture-free
-/// `fn(T) -> R` values can). So operators come in two forms:
-/// - `map_fn`, `filter_fn`, ... store a capture-free `fn` in the pipeline, so the flow stays lazy
-///   and re-runnable, but the function cannot capture locals.
-/// - `map`, `filter`, ... accept any closure (capturing allowed) but apply it eagerly and return a
-///   new flow whose source is the materialized list. Side effects inside those closures happen at
-///   the operator call, not at collection.
+/// Operators are structs implementing traits (`Mapper`, `Predicate`, `Each`, `Expander`, `Folder`,
+/// `Collector`). Blood cannot store capturing closures, and runtime function values cannot be used
+/// inside parallel worker callbacks, so operator state lives in struct fields and dispatch is static.
 ///
-/// Backpressure: `collect` hands values to the collector through a bounded `std.sync.Channel`
-/// (`buffer(n)` sets the capacity). Because Blood has no stackful fibers natively, the producer
-/// cannot suspend mid-way and let the collector drain on the same thread, so the producer runs on
-/// a green task stepped by `green.GreenRuntime`, and values beyond the bound are held in the
-/// producer's overflow queue until the collector takes them. See README "Limitations".
+/// Collection runs two green tasks on a pool of `width` OS threads:
+/// - the producer pulls values through the pipeline and `try_send`s them into a bounded channel;
+///   when the channel is full it yields, so the collector can drain it (backpressure);
+/// - the collector `try_recv`s values and yields while the channel is empty.
+/// Both are variants of one task enum, because one scheduler run holds one task type.
 namespace flow
 
-/// A producer that emits into an `Emitter`.
-pub struct Emitter<T> {
+/// A pull source of values. `next` returns `.None` when the source is exhausted.
+pub trait Source<T> {
+    fn next(mut s: Self) -> Option<T>;
+}
+
+pub trait Mapper<T, U> {
+    fn apply(s: Self, move x: T) -> U;
+}
+
+pub trait Predicate<T> {
+    fn accepts(s: Self, x: T) -> bool;
+}
+
+pub trait Each<T> {
+    fn each(mut s: Self, x: T);
+}
+
+/// Produces the inner values for one upstream value (`flat_map`).
+pub trait Expander<T, U> {
+    fn expand(s: Self, move x: T) -> Vec<U>;
+}
+
+pub trait Folder<A, T> {
+    fn fold(s: Self, move acc: A, move x: T) -> A;
+}
+
+pub trait Collector<T> {
+    fn accept(mut s: Self, move x: T);
+}
+
+/// Source that replays a list.
+pub struct Items<T> {
     pub items: Vec<T>,
+    pub i: u64,
 }
 
-/// Emits one value.
-pub fn Emitter.emit<T>(mut e: Emitter<T>, move value: T) {
-    e.items.push(move value)
+impl<T: std.Clone + std.Storable> Source<T> for Items<T> {
+    fn next(mut s: Items<T>) -> Option<T> {
+        let v = match s.items.get_cloned(s.i) {
+            .Some(x) => Option.Some(x.clone()),
+            .None => Option<T>.None,
+        }
+        s.i += 1
+        v
+    }
 }
 
-/// One stored pipeline stage. Only capture-free functions can be stored here.
-@derive(Copy)
-pub enum Stage<T> {
-    Map { f: fn(move T) -> T },
-    Filter { f: fn(T) -> bool },
-    Take { n: u64 },
-    Drop { n: u64 },
-    OnEach { f: fn(T) -> () },
+pub struct MapOp<S, M, T, U> {
+    pub src: S,
+    pub m: M,
+    pub tin: Option<T>,
+    pub tout: Option<U>,
 }
 
-/// Source of a flow.
-pub enum Source<T> {
-    Items { items: Vec<T> },
-    Producer { f: fn(move Emitter<T>) -> Emitter<T> },
+impl<T: std.Storable, U, S: Source<T>, M: Mapper<T, U>> Source<U> for MapOp<S, M, T, U> {
+    fn next(mut s: MapOp<S, M, T, U>) -> Option<U> {
+        match s.src.next() {
+            .Some(x) => Option.Some(s.m.apply(move x)),
+            .None => Option<U>.None,
+        }
+    }
 }
 
-/// A cold stream of `T` values.
-pub struct Flow<T> {
-    pub source: Source<T>,
-    pub stages: Vec<Stage<T>>,
-    /// Capacity of the bounded channel used between producer and collector.
+pub struct FilterOp<S, P> {
+    pub src: S,
+    pub p: P,
+}
+
+impl<T: std.Storable + std.Clone, S: Source<T>, P: Predicate<T>> Source<T> for FilterOp<S, P> {
+    fn next(mut s: FilterOp<S, P>) -> Option<T> {
+        loop {
+            match s.src.next() {
+                .Some(x) => {
+                    if s.p.accepts(x.clone()) { return Option.Some(x) }
+                },
+                .None => return Option<T>.None,
+            }
+        }
+    }
+}
+
+pub struct TakeOp<S> {
+    pub src: S,
+    pub left: u64,
+}
+
+impl<T, S: Source<T>> Source<T> for TakeOp<S> {
+    fn next(mut s: TakeOp<S>) -> Option<T> {
+        if s.left == 0 { return Option<T>.None }
+        s.left -= 1
+        s.src.next()
+    }
+}
+
+pub struct EachOp<S, E> {
+    pub src: S,
+    pub e: E,
+}
+
+impl<T: std.Storable + std.Clone, S: Source<T>, E: Each<T>> Source<T> for EachOp<S, E> {
+    fn next(mut s: EachOp<S, E>) -> Option<T> {
+        match s.src.next() {
+            .Some(x) => {
+                s.e.each(x.clone())
+                Option.Some(x)
+            },
+            .None => Option<T>.None,
+        }
+    }
+}
+
+pub struct FlatMapOp<S, E, T, U> {
+    pub src: S,
+    pub e: E,
+    pub pending: Vec<U>,
+    pub i: u64,
+    pub tin: Option<T>,
+}
+
+impl<T: std.Storable, U: std.Clone + std.Storable, S: Source<T>, E: Expander<T, U>> Source<U> for FlatMapOp<S, E, T, U> {
+    fn next(mut s: FlatMapOp<S, E, T, U>) -> Option<U> {
+        loop {
+            if s.i < s.pending.len() {
+                let v = match s.pending.get_cloned(s.i) {
+                    .Some(x) => Option.Some(x.clone()),
+                    .None => Option<U>.None,
+                }
+                s.i += 1
+                return v
+            }
+            match s.src.next() {
+                .Some(x) => {
+                    s.pending = s.e.expand(move x)
+                    s.i = 0
+                },
+                .None => return Option<U>.None,
+            }
+        }
+    }
+}
+
+/// A cold flow: a pipeline `S` producing `T`, plus scheduling options.
+pub struct Flow<T, S> {
+    pub src: S,
     pub capacity: u64,
+    pub width: u64,
+    pub elem: Option<T>,
 }
 
-/// Default channel capacity between producer and collector (Kotlin's default buffer is 64).
 pub const DEFAULT_CAPACITY: u64 = 64
 
-/// Builds a flow from a capture-free producer. The producer runs on every collection.
-pub fn flow<T>(f: fn(move Emitter<T>) -> Emitter<T>) -> Flow<T> {
-    Flow<T> { source: .Producer { f: f }, stages: [], capacity: DEFAULT_CAPACITY }
+/// Cold flow that replays `items`.
+pub fn flow_of<T>(move items: Vec<T>) -> Flow<T, Items<T>> {
+    Flow<T, Items<T>> { src: Items<T> { items: move items, i: 0 }, capacity: DEFAULT_CAPACITY, width: 2, elem: .None }
 }
 
-/// Builds a flow from a list of values.
-pub fn flow_of<T>(move items: Vec<T>) -> Flow<T> {
-    Flow<T> { source: .Items { items: move items }, stages: [], capacity: DEFAULT_CAPACITY }
+pub fn Flow.map<T, U, S, M>(move f: Flow<T, S>, move m: M) -> Flow<U, MapOp<S, M, T, U>> {
+    Flow<U, MapOp<S, M, T, U>> {
+        src: MapOp<S, M, T, U> { src: f.src, m: move m, tin: .None, tout: .None },
+        capacity: f.capacity,
+        width: f.width,
+        elem: .None,
+    }
 }
 
-/// An empty flow.
-pub fn empty<T>() -> Flow<T> {
-    Flow<T> { source: .Items { items: [] }, stages: [], capacity: DEFAULT_CAPACITY }
+pub fn Flow.filter<T, S, P>(move f: Flow<T, S>, move p: P) -> Flow<T, FilterOp<S, P>> {
+    Flow<T, FilterOp<S, P>> { src: FilterOp<S, P> { src: f.src, p: move p }, capacity: f.capacity, width: f.width, elem: .None }
 }
 
-/// Runs the source and returns its values.
-priv fn source_items<T: std.Clone>(f: Flow<T>) -> Vec<T> {
-    match f.source {
-        .Items { items } => items.clone(),
-        .Producer { f: p } => {
-            let e = p(Emitter<T> { items: [] })
-            e.items
+pub fn Flow.take<T, S>(move f: Flow<T, S>, n: u64) -> Flow<T, TakeOp<S>> {
+    Flow<T, TakeOp<S>> { src: TakeOp<S> { src: f.src, left: n }, capacity: f.capacity, width: f.width, elem: .None }
+}
+
+pub fn Flow.on_each<T, S, E>(move f: Flow<T, S>, move e: E) -> Flow<T, EachOp<S, E>> {
+    Flow<T, EachOp<S, E>> { src: EachOp<S, E> { src: f.src, e: move e }, capacity: f.capacity, width: f.width, elem: .None }
+}
+
+pub fn Flow.flat_map<T, U, S, E>(move f: Flow<T, S>, move e: E) -> Flow<U, FlatMapOp<S, E, T, U>> {
+    Flow<U, FlatMapOp<S, E, T, U>> {
+        src: FlatMapOp<S, E, T, U> { src: f.src, e: move e, pending: [], i: 0, tin: .None },
+        capacity: f.capacity,
+        width: f.width,
+        elem: .None,
+    }
+}
+
+/// Bounded-channel capacity between producer and collector (at least 1).
+pub fn Flow.buffer<T, S>(move f: Flow<T, S>, capacity: u64) -> Flow<T, S> {
+    let c = if capacity == 0 { 1 } else { capacity }
+    Flow<T, S> { src: f.src, capacity: c, width: f.width, elem: f.elem }
+}
+
+/// Number of OS worker threads used to run the producer and collector (at least 1).
+pub fn Flow.on_workers<T, S>(move f: Flow<T, S>, width: u64) -> Flow<T, S> {
+    let w = if width == 0 { 1 } else { width }
+    Flow<T, S> { src: f.src, capacity: f.capacity, width: w, elem: f.elem }
+}
+
+/// Shared state between the producer and collector green tasks.
+pub struct Link<T> {
+    pub ch: std.sync.Shared<std.sync.Mutex<std.sync.Channel<T>>>,
+    /// Values the producer could not send because the channel was full.
+    pub full_waits: std.sync.Shared<std.sync.Atomic<u64>>,
+    /// OS thread ids that ran producer steps and collector steps.
+    pub producer_threads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    pub collector_threads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+}
+
+pub enum FlowTask<T, S, C> {
+    Producer { src: S, link: Link<T>, pending: Option<T>, done: bool },
+    Collector { c: C, link: Link<T>, done: bool },
+}
+
+fn note_thread(threads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) {
+    let tid = std.perf.thread_id()
+    std.sync.Shared.with_mutex(threads, { mut ts =>
+        let seen = false
+        for t in ts { if t == tid { seen = true } }
+        if !seen { ts.push(tid) }
+    })
+}
+
+fn producer_step<T: std.Portable + std.Storable + std.Clone, S: Source<T> + ?Discard>(move src: S, move link: Link<T>, move pending: Option<T>, mut done: bool) -> (S, Link<T>, Option<T>, bool, green.Step) {
+    note_thread(link.producer_threads)
+    if done { return (src, link, pending, done, green.Step.Done) }
+    if pending is .None {
+        pending = src.next()
+        if pending is .None {
+            std.sync.Shared.with_mutex(link.ch, { mut ch => std.sync.Channel.close(ch) })
+            return (src, link, Option<T>.None, true, green.Step.Done)
+        }
+    }
+    match move pending {
+        .Some(x) => {
+            let sent = std.sync.Shared.with_mutex(link.ch, { mut ch => ch.try_send(move x) })
+            match sent {
+                .Ok(()) => (src, link, Option<T>.None, false, green.Step.Yield),
+                .Err(.Full { item }) => {
+                    let _ = std.sync.Shared.with(link.full_waits, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
+                    (src, link, Option.Some(move item), false, green.Step.Yield)
+                },
+                .Err(.Closed { item }) => (src, link, Option.Some(move item), true, green.Step.Done),
+            }
+        },
+        .None => (src, link, Option<T>.None, true, green.Step.Done),
+    }
+}
+
+fn collector_step<T: std.Portable + std.Storable + std.Clone, C: Collector<T> + ?Discard>(move c: C, move link: Link<T>, mut done: bool) -> (C, Link<T>, bool, green.Step) {
+    note_thread(link.collector_threads)
+    if done { return (c, link, done, green.Step.Done) }
+    let got = std.sync.Shared.with_mutex(link.ch, { mut ch => ch.try_recv() })
+    match move got {
+        .Ok(x) => {
+            Collector.accept(mut c, x.clone())
+            (c, link, false, green.Step.Yield)
+        },
+        .Err(.Empty) => (c, link, false, green.Step.Yield),
+        .Err(.Closed) => (c, link, true, green.Step.Done),
+    }
+}
+
+impl<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable, C: Collector<T> + std.Storable + ?Discard> green.GreenTask for FlowTask<T, S, C> {
+    fn step(mut s: FlowTask<T, S, C>, cx: green.Cx) -> green.Step {
+        match move s {
+            .Producer { src, link, pending, done } => {
+                let (src2, link2, pending2, done2, step) = producer_step(move src, move link, move pending, mut done)
+                s = FlowTask<T, S, C>.Producer { src: src2, link: link2, pending: pending2, done: done2 }
+                step
+            },
+            .Collector { c, link, done } => {
+                let (c2, link2, done2, step) = collector_step(move c, move link, mut done)
+                s = FlowTask<T, S, C>.Collector { c: c2, link: link2, done: done2 }
+                step
+            },
+        }
+    }
+}
+
+/// Result of collecting a flow: the collector state and backpressure statistics.
+pub struct Collected<C> {
+    pub collector: C,
+    /// Times the producer found the bounded channel full and yielded.
+    pub full_waits: u64,
+    pub producer_threads: u64,
+    pub collector_threads: u64,
+}
+
+fn release_link<T: std.Portable + ?Discard>(move link: Link<T>) {
+    std.sync.Shared.release_mutex_with(move link.ch, { move ch =>
+        std.sync.Channel.close_drain(move ch, { move x => drop_item(move x) })
+    })
+    std.sync.Shared.release_with(move link.full_waits, { move a => let _ = std.sync.Atomic.into_inner(move a) })
+    std.sync.Shared.release_mutex(move link.producer_threads)
+    std.sync.Shared.release_mutex(move link.collector_threads)
+}
+
+priv fn drop_item<T: ?Discard>(move x: T) {
+    let sink = std.sync.Channel<T>.unbounded()
+    match sink.try_send(move x) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => drop_item(move item),
+        .Err(.Closed { item }) => drop_item(move item),
+    }
+    std.Vec.drain_with(std.sync.Channel.into_vec(move sink), { move y => drop_item(move y) })
+}
+
+fn share_link<T>(link: Link<T>) -> Link<T> {
+    Link<T> {
+        ch: std.sync.Shared.share(link.ch),
+        full_waits: std.sync.Shared.share(link.full_waits),
+        producer_threads: std.sync.Shared.share(link.producer_threads),
+        collector_threads: std.sync.Shared.share(link.collector_threads),
+    }
+}
+
+/// Runs the flow: producer and collector are green tasks connected by a bounded channel.
+pub fn Flow.collect<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable, C: Collector<T> + std.Storable + ?Discard>(move f: Flow<T, S>, move c: C) -> Collected<C> needs { std.tasks.Tasks } {
+    let link = Link<T> {
+        ch: std.sync.Shared.new_mutex(std.sync.Channel<T>.new(f.capacity)),
+        full_waits: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        producer_threads: std.sync.Shared.new_mutex([]),
+        collector_threads: std.sync.Shared.new_mutex([]),
+    }
+    let tasks: Vec<FlowTask<T, S, C>> = std.Vec.new_linear<FlowTask<T, S, C>>()
+    std.Vec.push_linear(mut tasks, FlowTask<T, S, C>.Producer { src: f.src, link: share_link(link), pending: .None, done: false })
+    std.Vec.push_linear(mut tasks, FlowTask<T, S, C>.Collector { c: move c, link: share_link(link), done: false })
+    let r = green.run_green(f.width, move tasks)
+    let full = std.sync.Shared.with(link.full_waits, { a => a.load(std.sync.Ordering.Acquire) })
+    let pt = std.sync.Shared.with_mutex(link.producer_threads, { mut ts => ts.len() })
+    let ct = std.sync.Shared.with_mutex(link.collector_threads, { mut ts => ts.len() })
+    release_link(move link)
+    let out: std.sync.Channel<C> = std.sync.Channel<C>.unbounded()
+    std.Vec.drain_with(move r.tasks, { move t =>
+        match move t {
+            .Producer { src, link, pending, done } => {
+                release_link(move link)
+                match move pending {
+                    .Some(x) => drop_item(move x),
+                    .None => (),
+                }
+            },
+            .Collector { c, link, done } => {
+                release_link(move link)
+                match out.try_send(move c) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) => drop_collector(move item),
+                    .Err(.Closed { item }) => drop_collector(move item),
+                }
+            },
+        }
+    })
+    let got = std.sync.Channel.into_vec(move out)
+    // exactly one collector task
+    let sink: std.sync.Channel<C> = std.sync.Channel<C>.unbounded()
+    std.Vec.drain_with(move got, { move c =>
+        match sink.try_send(move c) {
+            .Ok(()) => (),
+            .Err(.Full { item }) => drop_collector(move item),
+            .Err(.Closed { item }) => drop_collector(move item),
+        }
+    })
+    let last = std.sync.Channel.into_vec(move sink)
+    let result = take_one(move last)
+    Collected<C> { collector: result, full_waits: full, producer_threads: pt, collector_threads: ct }
+}
+
+priv fn drop_collector<C: ?Discard>(move c: C) {
+    let sink = std.sync.Channel<C>.unbounded()
+    match sink.try_send(move c) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => drop_collector(move item),
+        .Err(.Closed { item }) => drop_collector(move item),
+    }
+    std.Vec.drain_with(std.sync.Channel.into_vec(move sink), { move y => drop_collector(move y) })
+}
+
+/// Takes the single collector out of a one-element vector.
+fn take_one<C: std.Storable + ?Discard>(move v: Vec<C>) -> C {
+    let items = v
+    match try std.Vec.pop_linear(mut items) {
+        .Ok(c) => {
+            match std.Vec.into_empty(move items) { .Ok(_) => (), .Err { error } => std.Vec.drain_with(move error, { move x => drop_collector(move x) }) }
+            c
+        },
+        .Err(_) => {
+            match std.Vec.into_empty(move items) { .Ok(_) => (), .Err { error } => std.Vec.drain_with(move error, { move x => drop_collector(move x) }) }
+            return take_one(Vec.new<C>())
         },
     }
 }
 
-/// Runs source and stored stages, producing the values this flow emits.
-pub fn Flow.produce<T: std.Clone + std.Storable>(f: Flow<T>) -> Vec<T> {
-    let cur = source_items(f)
-    for s in f.stages {
-        match s {
-            .Map { f: g } => {
-                let next: Vec<T> = []
-                for i in 0..cur.len() {
-                    let .Some(x) = cur.get_cloned(i) else { continue }
-                    next.push(g(move x))
-                }
-                cur = next
-            },
-            .Filter { f: g } => {
-                let next: Vec<T> = []
-                for i in 0..cur.len() {
-                    let .Some(x) = cur.get_cloned(i) else { continue }
-                    if g(x.clone()) { next.push(move x) }
-                }
-                cur = next
-            },
-            .Take { n } => {
-                let next: Vec<T> = []
-                for i in 0..cur.len() {
-                    if i >= n { break }
-                    let .Some(x) = cur.get_cloned(i) else { continue }
-                    next.push(move x)
-                }
-                cur = next
-            },
-            .Drop { n } => {
-                let next: Vec<T> = []
-                for i in 0..cur.len() {
-                    if i < n { continue }
-                    let .Some(x) = cur.get_cloned(i) else { continue }
-                    next.push(move x)
-                }
-                cur = next
-            },
-            .OnEach { f: g } => {
-                for i in 0..cur.len() {
-                    let .Some(x) = cur.get_cloned(i) else { continue }
-                    g(x)
-                }
-            },
+/// Collector that appends every value to a list.
+pub struct ListCollector<T> {
+    pub items: std.sync.Channel<T>,
+}
+
+impl<T: std.Storable + std.Portable> Collector<T> for ListCollector<T> {
+    fn accept(mut s: ListCollector<T>, move x: T) {
+        match s.items.try_send(move x) {
+            .Ok(()) => (),
+            .Err(.Full { item }) => drop_item(move item),
+            .Err(.Closed { item }) => drop_item(move item),
         }
     }
-    cur
 }
 
-priv fn push_stage<T>(move f: Flow<T>, move s: Stage<T>) -> Flow<T> {
-    let stages = f.stages
-    stages.push(move s)
-    Flow<T> { source: f.source, stages: stages, capacity: f.capacity }
+pub fn ListCollector.items<T: std.Portable + ?Discard>(move s: ListCollector<T>) -> Vec<T> {
+    std.sync.Channel.into_vec(move s.items)
 }
 
-/// Lazy map with a capture-free function (same element type).
-pub fn Flow.map_fn<T>(move f: Flow<T>, g: fn(move T) -> T) -> Flow<T> { push_stage(f, .Map { f: g }) }
-
-/// Lazy filter with a capture-free predicate.
-pub fn Flow.filter_fn<T>(move f: Flow<T>, g: fn(T) -> bool) -> Flow<T> { push_stage(f, .Filter { f: g }) }
-
-/// Lazy take.
-pub fn Flow.take<T>(move f: Flow<T>, n: u64) -> Flow<T> { push_stage(f, .Take { n: n }) }
-
-/// Lazy drop.
-pub fn Flow.drop<T>(move f: Flow<T>, n: u64) -> Flow<T> { push_stage(f, .Drop { n: n }) }
-
-/// Lazy side effect with a capture-free function.
-pub fn Flow.on_each_fn<T>(move f: Flow<T>, g: fn(T) -> ()) -> Flow<T> { push_stage(f, .OnEach { f: g }) }
-
-/// Sets the bounded-channel capacity used by `collect` (at least 1).
-pub fn Flow.buffer<T>(move f: Flow<T>, capacity: u64) -> Flow<T> {
-    let c = if capacity == 0 { 1 } else { capacity }
-    Flow<T> { source: f.source, stages: f.stages, capacity: c }
+/// Collects every value into a list.
+pub fn Flow.to_list<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable>(move f: Flow<T, S>) -> Vec<T> needs { std.tasks.Tasks } {
+    let r = f.collect(ListCollector<T> { items: std.sync.Channel<T>.unbounded() })
+    ListCollector.items(move r.collector)
 }
 
-fn materialized<T>(move items: Vec<T>, capacity: u64) -> Flow<T> {
-    Flow<T> { source: .Items { items: move items }, stages: [], capacity: capacity }
+pub struct FoldCollector<A, T, F> {
+    pub acc: A,
+    pub f: F,
+    pub elem: Option<T>,
 }
 
-/// Eager map accepting any closure (capturing allowed). Changes the element type.
-pub fn Flow.map<T: std.Clone + std.Storable, U: std.Storable>(f: Flow<T>, g: T -> U) -> Flow<U> {
-    let items = f.produce()
-    let out: Vec<U> = []
-    for i in 0..items.len() {
-        let .Some(x) = items.get_cloned(i) else { continue }
-        out.push(g(x))
-    }
-    materialized(move out, f.capacity)
-}
-
-/// Eager filter accepting any predicate closure.
-pub fn Flow.filter<T: std.Clone + std.Storable>(f: Flow<T>, g: T -> bool) -> Flow<T> {
-    let items = f.produce()
-    let out: Vec<T> = []
-    for i in 0..items.len() {
-        let .Some(x) = items.get_cloned(i) else { continue }
-        if g(x.clone()) { out.push(move x) }
-    }
-    materialized(move out, f.capacity)
-}
-
-/// Eager flat_map: each value becomes a flow, and the results are concatenated.
-pub fn Flow.flat_map<T: std.Clone + std.Storable, U: std.Clone + std.Storable>(f: Flow<T>, g: T -> Flow<U>) -> Flow<U> {
-    let items = f.produce()
-    let out: Vec<U> = []
-    for i in 0..items.len() {
-        let .Some(x) = items.get_cloned(i) else { continue }
-        let inner = g(x).produce()
-        for j in 0..inner.len() {
-            let .Some(y) = inner.get_cloned(j) else { continue }
-            out.push(move y)
-        }
-    }
-    materialized(move out, f.capacity)
-}
-
-/// Eager side effect accepting any closure.
-pub fn Flow.on_each<T: std.Clone + std.Storable>(f: Flow<T>, g: T -> ()) -> Flow<T> {
-    let items = f.produce()
-    for i in 0..items.len() {
-        let .Some(x) = items.get_cloned(i) else { continue }
-        g(x)
-    }
-    materialized(move items, f.capacity)
-}
-
-/// Collects all values into a list.
-pub fn Flow.to_list<T: std.Clone + std.Storable>(f: Flow<T>) -> Vec<T> {
-    f.produce()
-}
-
-/// Producer green task step: yields while there may be more values, finishes when woken after
-/// the collector has drained everything. Progress itself is tracked by `collect`, because a
-/// stored step `fn` cannot capture the channel or the item list.
-priv fn producer_step(state: u64) -> green.StepResult {
-    if state == 0 {
-        green.StepResult { outcome: .Yield, state: 1 }
-    } else {
-        green.StepResult { outcome: .Done, state: state }
+impl<A: std.Storable, T, F: Folder<A, T> + std.Storable> Collector<T> for FoldCollector<A, T, F> {
+    fn accept(mut s: FoldCollector<A, T, F>, move x: T) {
+        s.acc = s.f.fold(move s.acc, move x)
     }
 }
 
-/// Collects values, delivering each to `collector`.
-///
-/// The producer runs as a green task on a fresh `green.GreenRuntime`: it pushes values into a
-/// bounded channel of `capacity` slots. When the channel is full, remaining values wait in an
-/// overflow queue owned by the producer (see README). The collector drains the channel.
-pub fn Flow.collect<T: std.Clone + std.Storable>(f: Flow<T>, collector: (move T) -> ()) -> u64 needs { std.sys.Clock } {
-    let items = f.produce()
-    let rt = green.GreenRuntime.new(1)
-    // The producer is a green task whose state is the index of the next value to emit.
-    let producer = rt.spawn(producer_step, 0)
-    let ch = std.sync.Channel<T>.new(f.capacity)
-    let delivered: u64 = 0
-    let next = 0
-    // Producer green task: fills the channel up to its bound, yielding between batches.
-    loop {
-        while next < items.len() {
-            let .Some(x) = items.get_cloned(next) else { break }
-            match ch.try_send(move x) {
-                .Ok(()) => next += 1,
-                .Err(_) => break,
-            }
-        }
-        // Collector drains what is buffered.
-        loop {
-            match ch.try_recv() {
-                .Ok(v) => {
-                    collector(move v)
-                    delivered += 1
-                },
-                .Err(_) => break,
-            }
-        }
-        if next >= items.len() { break }
-    }
-    // Let the producer task observe completion and finish.
-    rt.wake(producer)
-    let _ = rt.drive()
-    green.GreenRuntime.shutdown(move rt)
-    std.sync.Channel.release(move ch)
-    delivered
-}
-
-/// Folds values from the left.
-pub fn Flow.fold<T: std.Clone + std.Storable, A: std.Storable>(f: Flow<T>, move init: A, g: (move A, move T) -> A) -> A {
-    let items = f.produce()
-    let acc = init
-    for i in 0..items.len() {
-        let .Some(x) = items.get_cloned(i) else { continue }
-        acc = g(move acc, move x)
-    }
-    acc
-}
-
-/// Number of emitted values.
-pub fn Flow.count<T: std.Clone + std.Storable>(f: Flow<T>) -> u64 {
-    f.produce().len()
-}
-
-/// Reduces values from the left; `.None` for an empty flow.
-pub fn Flow.reduce<T: std.Clone + std.Storable>(f: Flow<T>, g: (move T, move T) -> T) -> Option<T> {
-    let items = f.produce()
-    let acc: Option<T> = .None
-    for i in 0..items.len() {
-        let .Some(x) = items.get_cloned(i) else { continue }
-        acc = match move acc {
-            .Some(a) => .Some(g(move a, move x)),
-            .None => .Some(move x),
-        }
-    }
-    acc
-}
-
-/// channelFlow equivalent: `producer` receives a `Sender<T>` and may emit from concurrent work.
-///
-/// First pass: the producer runs on the calling thread and its emissions are recorded in the
-/// sender's unbounded buffer, then replayed by collectors through the bounded channel used by
-/// `collect`. A producer that blocks on a full bounded channel could not be drained concurrently
-/// on the same thread without stackful fibers, so the sender buffer is unbounded here.
-/// TODO: run the producer on a pool thread once task bodies can cross threads (fn pointers are
-/// not `Portable`), and use a bounded channel for real suspension-based backpressure.
-pub fn channel_flow<T>(capacity: u64, producer: (mut Sender<T>) -> ()) -> Flow<T> {
-    let s = Sender<T> { items: [] }
-    producer(mut s)
-    let c = if capacity == 0 { 1 } else { capacity }
-    Flow<T> { source: .Items { items: s.items }, stages: [], capacity: c }
-}
-
-/// Sink handed to a `channel_flow` producer.
-pub struct Sender<T> {
-    pub items: Vec<T>,
-}
-
-/// Sends one value from a `channel_flow` producer.
-pub fn Sender.send<T>(mut s: Sender<T>, move value: T) {
-    s.items.push(move value)
+/// Folds values from the left into `init`.
+pub fn Flow.fold<T: std.Portable + std.Storable + std.Clone, A: std.Storable, S: Source<T> + std.Storable, F: Folder<A, T> + std.Storable>(move f: Flow<T, S>, move init: A, move folder: F) -> A needs { std.tasks.Tasks } {
+    let r = f.collect(FoldCollector<A, T, F> { acc: move init, f: move folder, elem: .None })
+    r.collector.acc
 }
