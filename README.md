@@ -54,8 +54,8 @@ Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS thr
 - A task is a struct implementing `trait GreenTask { fn step(mut s: Self, cx: Cx) -> Step }`.
   Its fields are its continuation. Tasks are **stackless state machines**: `step` does a bounded
   amount of work and returns `Step.Yield`, `Step.Park { fd, writable }`, or `Step.Done`.
-- `run_green(width, initial)` starts exactly `width` worker threads with one
-  `std.tasks.for_n_unordered(width, width)`. There is no `fork` per task.
+- `run_green(pool_size, initial)` starts exactly `pool_size` worker threads with one
+  `std.tasks.for_n_unordered(pool_size, pool_size)`. There is no `fork` per task.
 - The ready queue is a shared `Channel<u64>` of task ids. A worker receives an id, steps that
   task, and either re-enqueues it (`Yield`), leaves it parked (`Park`), or decrements the live
   count (`Done`). When the live count reaches zero the ready queue is closed and workers exit.
@@ -75,7 +75,7 @@ Operators are trait structs that carry their own state:
   implementing `Source<T>`. They are lazy and cold: nothing runs until `collect`, `to_list`, or `fold`.
 - `collect` starts two green tasks, a producer and a collector, connected by a bounded channel
   (`buffer(n)`, default 64). The producer yields when the channel is full; the collector yields
-  when it is empty. `on_workers(width)` sets the pool size. The collector state is returned to the caller.
+  when it is empty. `on_workers(pool_size)` sets the pool size. The collector state is returned to the caller.
 - One scheduler run holds one task type, so producer and collector are variants of `FlowTask`.
 
 ### Reactor

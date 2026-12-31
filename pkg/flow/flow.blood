@@ -7,7 +7,7 @@
 /// `Collector`). Blood cannot store capturing closures, and runtime function values cannot be used
 /// inside parallel worker callbacks, so operator state lives in struct fields and dispatch is static.
 ///
-/// Collection runs two green tasks on a pool of `width` OS threads:
+/// Collection runs two green tasks on a pool of `pool_size` OS threads:
 /// - the producer pulls values through the pipeline and `try_send`s them into a bounded channel;
 ///   when the channel is full it yields, so the collector can drain it (backpressure);
 /// - the collector `try_recv`s values and yields while the channel is empty.
@@ -159,7 +159,7 @@ impl<T: std.Storable, U: std.Clone + std.Storable, S: Source<T>, E: Expander<T, 
 pub struct Flow<T, S> {
     pub src: S,
     pub capacity: u64,
-    pub width: u64,
+    pub pool_size: u64,
     pub elem: Option<T>,
 }
 
@@ -167,35 +167,35 @@ pub const DEFAULT_CAPACITY: u64 = 64
 
 /// Cold flow that replays `items`.
 pub fn flow_of<T>(move items: Vec<T>) -> Flow<T, Items<T>> {
-    Flow<T, Items<T>> { src: Items<T> { items: move items, i: 0 }, capacity: DEFAULT_CAPACITY, width: 2, elem: .None }
+    Flow<T, Items<T>> { src: Items<T> { items: move items, i: 0 }, capacity: DEFAULT_CAPACITY, pool_size: 2, elem: .None }
 }
 
 pub fn Flow.map<T, U, S, M>(move f: Flow<T, S>, move m: M) -> Flow<U, MapOp<S, M, T, U>> {
     Flow<U, MapOp<S, M, T, U>> {
         src: MapOp<S, M, T, U> { src: f.src, m: move m, tin: .None, tout: .None },
         capacity: f.capacity,
-        width: f.width,
+        pool_size: f.pool_size,
         elem: .None,
     }
 }
 
 pub fn Flow.filter<T, S, P>(move f: Flow<T, S>, move p: P) -> Flow<T, FilterOp<S, P>> {
-    Flow<T, FilterOp<S, P>> { src: FilterOp<S, P> { src: f.src, p: move p }, capacity: f.capacity, width: f.width, elem: .None }
+    Flow<T, FilterOp<S, P>> { src: FilterOp<S, P> { src: f.src, p: move p }, capacity: f.capacity, pool_size: f.pool_size, elem: .None }
 }
 
 pub fn Flow.take<T, S>(move f: Flow<T, S>, n: u64) -> Flow<T, TakeOp<S>> {
-    Flow<T, TakeOp<S>> { src: TakeOp<S> { src: f.src, left: n }, capacity: f.capacity, width: f.width, elem: .None }
+    Flow<T, TakeOp<S>> { src: TakeOp<S> { src: f.src, left: n }, capacity: f.capacity, pool_size: f.pool_size, elem: .None }
 }
 
 pub fn Flow.on_each<T, S, E>(move f: Flow<T, S>, move e: E) -> Flow<T, EachOp<S, E>> {
-    Flow<T, EachOp<S, E>> { src: EachOp<S, E> { src: f.src, e: move e }, capacity: f.capacity, width: f.width, elem: .None }
+    Flow<T, EachOp<S, E>> { src: EachOp<S, E> { src: f.src, e: move e }, capacity: f.capacity, pool_size: f.pool_size, elem: .None }
 }
 
 pub fn Flow.flat_map<T, U, S, E>(move f: Flow<T, S>, move e: E) -> Flow<U, FlatMapOp<S, E, T, U>> {
     Flow<U, FlatMapOp<S, E, T, U>> {
         src: FlatMapOp<S, E, T, U> { src: f.src, e: move e, pending: [], i: 0, tin: .None },
         capacity: f.capacity,
-        width: f.width,
+        pool_size: f.pool_size,
         elem: .None,
     }
 }
@@ -203,13 +203,13 @@ pub fn Flow.flat_map<T, U, S, E>(move f: Flow<T, S>, move e: E) -> Flow<U, FlatM
 /// Bounded-channel capacity between producer and collector (at least 1).
 pub fn Flow.buffer<T, S>(move f: Flow<T, S>, capacity: u64) -> Flow<T, S> {
     let c = if capacity == 0 { 1 } else { capacity }
-    Flow<T, S> { src: f.src, capacity: c, width: f.width, elem: f.elem }
+    Flow<T, S> { src: f.src, capacity: c, pool_size: f.pool_size, elem: f.elem }
 }
 
 /// Number of OS worker threads used to run the producer and collector (at least 1).
-pub fn Flow.on_workers<T, S>(move f: Flow<T, S>, width: u64) -> Flow<T, S> {
-    let w = if width == 0 { 1 } else { width }
-    Flow<T, S> { src: f.src, capacity: f.capacity, width: w, elem: f.elem }
+pub fn Flow.on_workers<T, S>(move f: Flow<T, S>, pool_size: u64) -> Flow<T, S> {
+    let w = if pool_size == 0 { 1 } else { pool_size }
+    Flow<T, S> { src: f.src, capacity: f.capacity, pool_size: w, elem: f.elem }
 }
 
 /// Shared state between the producer and collector green tasks.
@@ -341,7 +341,7 @@ pub fn Flow.collect<T: std.Portable + std.Storable + std.Clone, S: Source<T> + s
     let tasks: Vec<FlowTask<T, S, C>> = std.Vec.new_linear<FlowTask<T, S, C>>()
     std.Vec.push_linear(mut tasks, FlowTask<T, S, C>.Producer { src: f.src, link: share_link(link), pending: .None, done: false })
     std.Vec.push_linear(mut tasks, FlowTask<T, S, C>.Collector { c: move c, link: share_link(link), done: false })
-    let r = green.run_green(f.width, move tasks)
+    let r = green.run_green(f.pool_size, move tasks)
     let full = std.sync.Shared.with(link.full_waits, { a => a.load(std.sync.Ordering.Acquire) })
     let pt = std.sync.Shared.with_mutex(link.producer_threads, { mut ts => ts.len() })
     let ct = std.sync.Shared.with_mutex(link.collector_threads, { mut ts => ts.len() })

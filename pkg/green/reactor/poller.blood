@@ -93,9 +93,9 @@ pub fn PollerThread.stop(move p: PollerThread) -> u64 {
     served
 }
 
-/// Runs green tasks on `width` workers with a reactor poller thread that wakes tasks parked on fds.
-pub fn run_green_io<T: green.GreenTask + std.Portable + ?Discard + std.Storable>(width: u64, move initial: Vec<T>) -> green.Report<T> needs { std.tasks.Tasks, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
-    let w = if width == 0 { 1 } else { width }
+/// Runs green tasks on `pool_size` workers with a reactor poller thread that wakes tasks parked on fds.
+pub fn run_green_io<T: green.GreenTask + std.Portable + ?Discard + std.Storable>(pool_size: u64, move initial: Vec<T>) -> green.Report<T> needs { std.tasks.Tasks, std.sys.Poll, std.sys.Threads } fails { std.sys.IoError } {
+    let w = if pool_size == 0 { 1 } else { pool_size }
     let core = green.start_core(move initial)
     let poller = match try PollerThread.start(core) {
         .Ok(p) => p,

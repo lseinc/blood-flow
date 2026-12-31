@@ -10,7 +10,7 @@
 /// generic `T: GreenTask` are accepted.
 ///
 /// - Ready queue: `std.sync.Channel<u64>` of task ids, shared by all workers (MPMC).
-/// - Workers: exactly `width` pool threads, started with one `std.tasks.for_n_unordered(width, width)`
+/// - Workers: exactly `pool_size` pool threads, started with one `std.tasks.for_n_unordered(pool_size, pool_size)`
 ///   inside a `scope`. No per-task OS threads.
 /// - Task storage: a table of per-task slots (`Shared<Slot<T>>`), each with its own `Mutex`, so
 ///   steps of different tasks run in parallel. The table itself is only locked to look up slots.
@@ -426,10 +426,10 @@ pub fn finish_core<T: ?Discard + std.Storable>(move core: Core<T>) -> Report<T> 
     Report<T> { tasks: out, workers_used: used, steps: steps, order: order }
 }
 
-/// Runs `initial` tasks on `width` worker threads until every task is done. Parked tasks must be
+/// Runs `initial` tasks on `pool_size` worker threads until every task is done. Parked tasks must be
 /// woken by the reactor or a `Handle`.
-pub fn run_green<T: GreenTask + std.Portable + ?Discard + std.Storable>(width: u64, move initial: Vec<T>) -> Report<T> needs { std.tasks.Tasks } {
-    let w = if width == 0 { 1 } else { width }
+pub fn run_green<T: GreenTask + std.Portable + ?Discard + std.Storable>(pool_size: u64, move initial: Vec<T>) -> Report<T> needs { std.tasks.Tasks } {
+    let w = if pool_size == 0 { 1 } else { pool_size }
     let core = start_core(move initial)
     scope {
         std.tasks.for_n_unordered(w, w) { i =>
