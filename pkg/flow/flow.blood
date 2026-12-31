@@ -1,20 +1,36 @@
-/// Cold Flow-style streams inspired by Kotlin Flow, built on trait-based green tasks.
+/// Cold Flow-style streams inspired by Kotlin Flow, built on cooperative green tasks.
 ///
-/// A flow is a lazy pipeline value: a source plus operator structs. Nothing runs until a terminal
+/// A flow is a lazy pipeline value: a source plus operator stages. Nothing runs until a terminal
 /// operator (`collect`, `to_list`, `fold`) is called, and each terminal call runs the pipeline again.
 ///
-/// Operators are structs implementing traits (`Mapper`, `Predicate`, `Each`, `Expander`, `Folder`,
-/// `Collector`). Blood cannot store capturing closures, and runtime function values cannot be used
-/// inside parallel worker callbacks, so operator state lives in struct fields and dispatch is static.
+/// Primary API: capture-free `fn(...)` operators (`map`, `filter`, `map_cx`, `on_each`,
+/// `on_each_cx`, `try_map`, `catch_err`, `fold`), stored inside nominal stage structs.
+/// Requires a Blood compiler with `Portable + Shareable` `TyNode.Fn`
+/// (`lseinc/blood@shareable-closures`).
 ///
-/// Collection runs two green tasks on a pool of `pool_size` OS threads:
-/// - the producer pulls values through the pipeline and `try_send`s them into a bounded channel;
-///   when the channel is full it yields, so the collector can drain it (backpressure);
-/// - the collector `try_recv`s values and yields while the channel is empty.
-/// Both are variants of one task enum, because one scheduler run holds one task type.
+/// Stateful trait-struct operators (`Mapper`, `Predicate`, `Each`, `Expander`, `Folder`,
+/// `Collector`) remain available via `map_op`, `filter_op`, `on_each_op`, `flat_map`, `fold_op`.
+///
+/// Collection runs two green tasks (producer + collector) on a pool of `pool_size` OS threads
+/// connected by a bounded channel for backpressure. The runtime never logs on its own; records
+/// pushed to `LogSink` by `on_each_cx` are drained into `std.Log` immediately after each step
+/// on the same worker thread.
 namespace flow
 
-/// A pull source of values. `next` returns `.None` when the source is exhausted.
+/// Per-run mutable cursor passed to `CxSource.next_cx` so pipeline stages stay immutable
+/// (`Shareable`) and `Flow` stays cold and re-runnable.
+@derive(Copy)
+pub struct FlowCursor {
+    pub pos: u64,
+    pub emitted: u64,
+}
+
+/// Context-aware pull source. Every fn-based and trait-based stage implements `CxSource`.
+pub trait CxSource<T> {
+    fn next_cx(s: Self, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T>;
+}
+
+/// Legacy context-free pull source (retained for compatibility).
 pub trait Source<T> {
     fn next(mut s: Self) -> Option<T>;
 }
@@ -28,7 +44,7 @@ pub trait Predicate<T> {
 }
 
 pub trait Each<T> {
-    fn each(mut s: Self, x: T);
+    fn each(s: Self, x: T);
 }
 
 /// Produces the inner values for one upstream value (`flat_map`).
@@ -61,6 +77,157 @@ impl<T: std.Clone + std.Storable> Source<T> for Items<T> {
     }
 }
 
+impl<T: std.Clone + std.Storable> CxSource<T> for Items<T> {
+    fn next_cx(s: Items<T>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T> {
+        let _ = cx
+        let _ = logs
+        let v = match s.items.get_cloned(cur.pos) {
+            .Some(x) => Option.Some(x.clone()),
+            .None => Option<T>.None,
+        }
+        cur.pos += 1
+        v
+    }
+}
+
+// --- Fn-pointer stage structs ---
+
+pub struct FnMapOp<S, T, U> {
+    pub src: S,
+    pub f: fn(move T) -> U,
+    pub tin: Option<T>,
+    pub tout: Option<U>,
+}
+
+impl<T: std.Storable, U: std.Storable, S: CxSource<T>> CxSource<U> for FnMapOp<S, T, U> {
+    fn next_cx(s: FnMapOp<S, T, U>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<U> {
+        match s.src.next_cx(cx, logs, mut cur) {
+            .Some(x) => {
+                let op = s.f
+                Option.Some(op(move x))
+            },
+            .None => Option<U>.None,
+        }
+    }
+}
+
+pub struct FnMapCxOp<S, T, U> {
+    pub src: S,
+    pub f: fn(move green.Cx, move T) -> U,
+    pub tin: Option<T>,
+    pub tout: Option<U>,
+}
+
+impl<T: std.Storable, U: std.Storable, S: CxSource<T>> CxSource<U> for FnMapCxOp<S, T, U> {
+    fn next_cx(s: FnMapCxOp<S, T, U>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<U> {
+        match s.src.next_cx(cx, logs, mut cur) {
+            .Some(x) => {
+                let op = s.f
+                Option.Some(op(move cx, move x))
+            },
+            .None => Option<U>.None,
+        }
+    }
+}
+
+pub struct FnFilterOp<S, T> {
+    pub src: S,
+    pub pred: fn(T) -> bool,
+    pub elem: Option<T>,
+}
+
+impl<T: std.Storable + std.Clone, S: CxSource<T>> CxSource<T> for FnFilterOp<S, T> {
+    fn next_cx(s: FnFilterOp<S, T>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T> {
+        let p = s.pred
+        loop {
+            match s.src.next_cx(cx, logs, mut cur) {
+                .Some(x) => if p(x.clone()) { return Option.Some(x) },
+                .None => return Option<T>.None,
+            }
+        }
+    }
+}
+
+pub struct FnOnEachOp<S, T> {
+    pub src: S,
+    pub f: fn(T) -> (),
+    pub elem: Option<T>,
+}
+
+impl<T: std.Storable + std.Clone, S: CxSource<T>> CxSource<T> for FnOnEachOp<S, T> {
+    fn next_cx(s: FnOnEachOp<S, T>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T> {
+        match s.src.next_cx(cx, logs, mut cur) {
+            .Some(x) => {
+                let op = s.f
+                op(x.clone())
+                Option.Some(x)
+            },
+            .None => Option<T>.None,
+        }
+    }
+}
+
+pub struct FnOnEachCxOp<S, T> {
+    pub src: S,
+    pub f: fn(green.Cx, T, LogSink) -> (),
+    pub elem: Option<T>,
+}
+
+impl<T: std.Storable + std.Clone, S: CxSource<T>> CxSource<T> for FnOnEachCxOp<S, T> {
+    fn next_cx(s: FnOnEachCxOp<S, T>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T> {
+        match s.src.next_cx(cx, logs, mut cur) {
+            .Some(x) => {
+                let op = s.f
+                op(cx, x.clone(), logs)
+                Option.Some(x)
+            },
+            .None => Option<T>.None,
+        }
+    }
+}
+
+pub struct FnTryMapOp<S, T, U, E> {
+    pub src: S,
+    pub f: fn(move T) -> std.Result<U, E>,
+    pub tin: Option<T>,
+    pub tout: Option<std.Result<U, E>>,
+}
+
+impl<T: std.Storable, U: std.Storable, E: std.Storable, S: CxSource<T>> CxSource<std.Result<U, E>> for FnTryMapOp<S, T, U, E> {
+    fn next_cx(s: FnTryMapOp<S, T, U, E>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<std.Result<U, E>> {
+        match s.src.next_cx(cx, logs, mut cur) {
+            .Some(x) => {
+                let op = s.f
+                Option.Some(op(move x))
+            },
+            .None => Option<std.Result<U, E>>.None,
+        }
+    }
+}
+
+pub struct FnCatchOp<S, U, E> {
+    pub src: S,
+    pub handler: fn(move E) -> U,
+    pub elem: Option<std.Result<U, E>>,
+}
+
+impl<U: std.Storable, E: std.Storable, S: CxSource<std.Result<U, E>>> CxSource<U> for FnCatchOp<S, U, E> {
+    fn next_cx(s: FnCatchOp<S, U, E>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<U> {
+        match s.src.next_cx(cx, logs, mut cur) {
+            .Some(res) => match move res {
+                .Ok(v) => Option.Some(v),
+                .Err(e) => {
+                    let h = s.handler
+                    Option.Some(h(move e))
+                },
+            },
+            .None => Option<U>.None,
+        }
+    }
+}
+
+// --- Shared & trait-struct stage structs ---
+
 pub struct MapOp<S, M, T, U> {
     pub src: S,
     pub m: M,
@@ -68,9 +235,9 @@ pub struct MapOp<S, M, T, U> {
     pub tout: Option<U>,
 }
 
-impl<T: std.Storable, U, S: Source<T>, M: Mapper<T, U>> Source<U> for MapOp<S, M, T, U> {
-    fn next(mut s: MapOp<S, M, T, U>) -> Option<U> {
-        match s.src.next() {
+impl<T: std.Storable, U, S: CxSource<T>, M: Mapper<T, U>> CxSource<U> for MapOp<S, M, T, U> {
+    fn next_cx(s: MapOp<S, M, T, U>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<U> {
+        match s.src.next_cx(cx, logs, mut cur) {
             .Some(x) => Option.Some(s.m.apply(move x)),
             .None => Option<U>.None,
         }
@@ -82,13 +249,11 @@ pub struct FilterOp<S, P> {
     pub p: P,
 }
 
-impl<T: std.Storable + std.Clone, S: Source<T>, P: Predicate<T>> Source<T> for FilterOp<S, P> {
-    fn next(mut s: FilterOp<S, P>) -> Option<T> {
+impl<T: std.Storable + std.Clone, S: CxSource<T>, P: Predicate<T>> CxSource<T> for FilterOp<S, P> {
+    fn next_cx(s: FilterOp<S, P>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T> {
         loop {
-            match s.src.next() {
-                .Some(x) => {
-                    if s.p.accepts(x.clone()) { return Option.Some(x) }
-                },
+            match s.src.next_cx(cx, logs, mut cur) {
+                .Some(x) => if s.p.accepts(x.clone()) { return Option.Some(x) },
                 .None => return Option<T>.None,
             }
         }
@@ -100,11 +265,16 @@ pub struct TakeOp<S> {
     pub left: u64,
 }
 
-impl<T, S: Source<T>> Source<T> for TakeOp<S> {
-    fn next(mut s: TakeOp<S>) -> Option<T> {
-        if s.left == 0 { return Option<T>.None }
-        s.left -= 1
-        s.src.next()
+impl<T, S: CxSource<T>> CxSource<T> for TakeOp<S> {
+    fn next_cx(s: TakeOp<S>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T> {
+        if cur.emitted >= s.left { return Option<T>.None }
+        match s.src.next_cx(cx, logs, mut cur) {
+            .Some(x) => {
+                cur.emitted += 1
+                Option.Some(x)
+            },
+            .None => Option<T>.None,
+        }
     }
 }
 
@@ -113,9 +283,9 @@ pub struct EachOp<S, E> {
     pub e: E,
 }
 
-impl<T: std.Storable + std.Clone, S: Source<T>, E: Each<T>> Source<T> for EachOp<S, E> {
-    fn next(mut s: EachOp<S, E>) -> Option<T> {
-        match s.src.next() {
+impl<T: std.Storable + std.Clone, S: CxSource<T>, E: Each<T>> CxSource<T> for EachOp<S, E> {
+    fn next_cx(s: EachOp<S, E>, cx: green.Cx, logs: LogSink, mut cur: FlowCursor) -> Option<T> {
+        match s.src.next_cx(cx, logs, mut cur) {
             .Some(x) => {
                 s.e.each(x.clone())
                 Option.Some(x)
@@ -155,7 +325,7 @@ impl<T: std.Storable, U: std.Clone + std.Storable, S: Source<T>, E: Expander<T, 
     }
 }
 
-/// A cold flow: a pipeline `S` producing `T`, plus scheduling options.
+/// Cold flow value holding its pipeline source and execution parameters.
 pub struct Flow<T, S> {
     pub src: S,
     pub capacity: u64,
@@ -170,7 +340,78 @@ pub fn flow_of<T>(move items: Vec<T>) -> Flow<T, Items<T>> {
     Flow<T, Items<T>> { src: Items<T> { items: move items, i: 0 }, capacity: DEFAULT_CAPACITY, pool_size: 2, elem: .None }
 }
 
-pub fn Flow.map<T, U, S, M>(move f: Flow<T, S>, move m: M) -> Flow<U, MapOp<S, M, T, U>> {
+// --- Primary fn-pointer Flow operators ---
+
+pub fn Flow.map<T, U, S>(move f: Flow<T, S>, op: fn(move T) -> U) -> Flow<U, FnMapOp<S, T, U>> {
+    Flow<U, FnMapOp<S, T, U>> {
+        src: FnMapOp<S, T, U> { src: f.src, f: op, tin: .None, tout: .None },
+        capacity: f.capacity,
+        pool_size: f.pool_size,
+        elem: .None,
+    }
+}
+
+pub fn Flow.map_cx<T, U, S>(move f: Flow<T, S>, op: fn(move green.Cx, move T) -> U) -> Flow<U, FnMapCxOp<S, T, U>> {
+    Flow<U, FnMapCxOp<S, T, U>> {
+        src: FnMapCxOp<S, T, U> { src: f.src, f: op, tin: .None, tout: .None },
+        capacity: f.capacity,
+        pool_size: f.pool_size,
+        elem: .None,
+    }
+}
+
+pub fn Flow.filter<T, S>(move f: Flow<T, S>, pred: fn(T) -> bool) -> Flow<T, FnFilterOp<S, T>> {
+    Flow<T, FnFilterOp<S, T>> {
+        src: FnFilterOp<S, T> { src: f.src, pred: pred, elem: .None },
+        capacity: f.capacity,
+        pool_size: f.pool_size,
+        elem: .None,
+    }
+}
+
+pub fn Flow.on_each<T, S>(move f: Flow<T, S>, op: fn(T) -> ()) -> Flow<T, FnOnEachOp<S, T>> {
+    Flow<T, FnOnEachOp<S, T>> {
+        src: FnOnEachOp<S, T> { src: f.src, f: op, elem: .None },
+        capacity: f.capacity,
+        pool_size: f.pool_size,
+        elem: .None,
+    }
+}
+
+pub fn Flow.on_each_cx<T, S>(move f: Flow<T, S>, op: fn(green.Cx, T, LogSink) -> ()) -> Flow<T, FnOnEachCxOp<S, T>> {
+    Flow<T, FnOnEachCxOp<S, T>> {
+        src: FnOnEachCxOp<S, T> { src: f.src, f: op, elem: .None },
+        capacity: f.capacity,
+        pool_size: f.pool_size,
+        elem: .None,
+    }
+}
+
+pub fn Flow.try_map<T, U, E, S>(move f: Flow<T, S>, op: fn(move T) -> std.Result<U, E>) -> Flow<std.Result<U, E>, FnTryMapOp<S, T, U, E>> {
+    Flow<std.Result<U, E>, FnTryMapOp<S, T, U, E>> {
+        src: FnTryMapOp<S, T, U, E> { src: f.src, f: op, tin: .None, tout: .None },
+        capacity: f.capacity,
+        pool_size: f.pool_size,
+        elem: .None,
+    }
+}
+
+pub fn Flow.catch_err<U, E, S>(move f: Flow<std.Result<U, E>, S>, handler: fn(move E) -> U) -> Flow<U, FnCatchOp<S, U, E>> {
+    Flow<U, FnCatchOp<S, U, E>> {
+        src: FnCatchOp<S, U, E> { src: f.src, handler: handler, elem: .None },
+        capacity: f.capacity,
+        pool_size: f.pool_size,
+        elem: .None,
+    }
+}
+
+pub fn Flow.take<T, S>(move f: Flow<T, S>, n: u64) -> Flow<T, TakeOp<S>> {
+    Flow<T, TakeOp<S>> { src: TakeOp<S> { src: f.src, left: n }, capacity: f.capacity, pool_size: f.pool_size, elem: .None }
+}
+
+// --- Stateful trait-struct Flow operators (retained for compatibility) ---
+
+pub fn Flow.map_op<T, U, S, M>(move f: Flow<T, S>, move m: M) -> Flow<U, MapOp<S, M, T, U>> {
     Flow<U, MapOp<S, M, T, U>> {
         src: MapOp<S, M, T, U> { src: f.src, m: move m, tin: .None, tout: .None },
         capacity: f.capacity,
@@ -179,25 +420,12 @@ pub fn Flow.map<T, U, S, M>(move f: Flow<T, S>, move m: M) -> Flow<U, MapOp<S, M
     }
 }
 
-pub fn Flow.filter<T, S, P>(move f: Flow<T, S>, move p: P) -> Flow<T, FilterOp<S, P>> {
+pub fn Flow.filter_op<T, S, P>(move f: Flow<T, S>, move p: P) -> Flow<T, FilterOp<S, P>> {
     Flow<T, FilterOp<S, P>> { src: FilterOp<S, P> { src: f.src, p: move p }, capacity: f.capacity, pool_size: f.pool_size, elem: .None }
 }
 
-pub fn Flow.take<T, S>(move f: Flow<T, S>, n: u64) -> Flow<T, TakeOp<S>> {
-    Flow<T, TakeOp<S>> { src: TakeOp<S> { src: f.src, left: n }, capacity: f.capacity, pool_size: f.pool_size, elem: .None }
-}
-
-pub fn Flow.on_each<T, S, E>(move f: Flow<T, S>, move e: E) -> Flow<T, EachOp<S, E>> {
+pub fn Flow.on_each_op<T, S, E>(move f: Flow<T, S>, move e: E) -> Flow<T, EachOp<S, E>> {
     Flow<T, EachOp<S, E>> { src: EachOp<S, E> { src: f.src, e: move e }, capacity: f.capacity, pool_size: f.pool_size, elem: .None }
-}
-
-pub fn Flow.flat_map<T, U, S, E>(move f: Flow<T, S>, move e: E) -> Flow<U, FlatMapOp<S, E, T, U>> {
-    Flow<U, FlatMapOp<S, E, T, U>> {
-        src: FlatMapOp<S, E, T, U> { src: f.src, e: move e, pending: [], i: 0, tin: .None },
-        capacity: f.capacity,
-        pool_size: f.pool_size,
-        elem: .None,
-    }
 }
 
 /// Bounded-channel capacity between producer and collector (at least 1).
@@ -222,9 +450,17 @@ pub struct Link<T> {
     pub collector_threads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
 }
 
-pub enum FlowTask<T, S, C> {
-    Producer { src: S, link: Link<T>, pending: Option<T>, done: bool },
-    Collector { c: C, link: Link<T>, done: bool },
+priv struct ProducerState<T> {
+    pub cur: FlowCursor,
+    pub pending: Option<T>,
+    pub steps: u64,
+    pub done: bool,
+}
+
+priv struct CollectorState<C> {
+    pub c: Option<C>,
+    pub steps: u64,
+    pub done: bool,
 }
 
 fn note_thread(threads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) {
@@ -234,63 +470,6 @@ fn note_thread(threads: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) {
         for t in ts { if t == tid { seen = true } }
         if !seen { ts.push(tid) }
     })
-}
-
-fn producer_step<T: std.Portable + std.Storable + std.Clone, S: Source<T> + ?Discard>(move src: S, move link: Link<T>, move pending: Option<T>, mut done: bool) -> (S, Link<T>, Option<T>, bool, green.Step) {
-    note_thread(link.producer_threads)
-    if done { return (src, link, pending, done, green.Step.Done) }
-    if pending is .None {
-        pending = src.next()
-        if pending is .None {
-            std.sync.Shared.with_mutex(link.ch, { mut ch => std.sync.Channel.close(ch) })
-            return (src, link, Option<T>.None, true, green.Step.Done)
-        }
-    }
-    match move pending {
-        .Some(x) => {
-            let sent = std.sync.Shared.with_mutex(link.ch, { mut ch => ch.try_send(move x) })
-            match sent {
-                .Ok(()) => (src, link, Option<T>.None, false, green.Step.Yield),
-                .Err(.Full { item }) => {
-                    let _ = std.sync.Shared.with(link.full_waits, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
-                    (src, link, Option.Some(move item), false, green.Step.Yield)
-                },
-                .Err(.Closed { item }) => (src, link, Option.Some(move item), true, green.Step.Done),
-            }
-        },
-        .None => (src, link, Option<T>.None, true, green.Step.Done),
-    }
-}
-
-fn collector_step<T: std.Portable + std.Storable + std.Clone, C: Collector<T> + ?Discard>(move c: C, move link: Link<T>, mut done: bool) -> (C, Link<T>, bool, green.Step) {
-    note_thread(link.collector_threads)
-    if done { return (c, link, done, green.Step.Done) }
-    let got = std.sync.Shared.with_mutex(link.ch, { mut ch => ch.try_recv() })
-    match move got {
-        .Ok(x) => {
-            Collector.accept(mut c, x.clone())
-            (c, link, false, green.Step.Yield)
-        },
-        .Err(.Empty) => (c, link, false, green.Step.Yield),
-        .Err(.Closed) => (c, link, true, green.Step.Done),
-    }
-}
-
-impl<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable, C: Collector<T> + std.Storable + ?Discard> green.GreenTask for FlowTask<T, S, C> {
-    fn step(mut s: FlowTask<T, S, C>, cx: green.Cx) -> green.Step {
-        match move s {
-            .Producer { src, link, pending, done } => {
-                let (src2, link2, pending2, done2, step) = producer_step(move src, move link, move pending, mut done)
-                s = FlowTask<T, S, C>.Producer { src: src2, link: link2, pending: pending2, done: done2 }
-                step
-            },
-            .Collector { c, link, done } => {
-                let (c2, link2, done2, step) = collector_step(move c, move link, mut done)
-                s = FlowTask<T, S, C>.Collector { c: c2, link: link2, done: done2 }
-                step
-            },
-        }
-    }
 }
 
 /// Result of collecting a flow: the collector state and backpressure statistics.
@@ -321,66 +500,6 @@ priv fn drop_item<T: ?Discard>(move x: T) {
     std.Vec.drain_with(std.sync.Channel.into_vec(move sink), { move y => drop_item(move y) })
 }
 
-fn share_link<T>(link: Link<T>) -> Link<T> {
-    Link<T> {
-        ch: std.sync.Shared.share(link.ch),
-        full_waits: std.sync.Shared.share(link.full_waits),
-        producer_threads: std.sync.Shared.share(link.producer_threads),
-        collector_threads: std.sync.Shared.share(link.collector_threads),
-    }
-}
-
-/// Runs the flow: producer and collector are green tasks connected by a bounded channel.
-pub fn Flow.collect<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable, C: Collector<T> + std.Storable + ?Discard>(move f: Flow<T, S>, move c: C) -> Collected<C> needs { std.tasks.Tasks } {
-    let link = Link<T> {
-        ch: std.sync.Shared.new_mutex(std.sync.Channel<T>.new(f.capacity)),
-        full_waits: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
-        producer_threads: std.sync.Shared.new_mutex([]),
-        collector_threads: std.sync.Shared.new_mutex([]),
-    }
-    let tasks: Vec<FlowTask<T, S, C>> = std.Vec.new_linear<FlowTask<T, S, C>>()
-    std.Vec.push_linear(mut tasks, FlowTask<T, S, C>.Producer { src: f.src, link: share_link(link), pending: .None, done: false })
-    std.Vec.push_linear(mut tasks, FlowTask<T, S, C>.Collector { c: move c, link: share_link(link), done: false })
-    let r = green.run_green(f.pool_size, move tasks)
-    let full = std.sync.Shared.with(link.full_waits, { a => a.load(std.sync.Ordering.Acquire) })
-    let pt = std.sync.Shared.with_mutex(link.producer_threads, { mut ts => ts.len() })
-    let ct = std.sync.Shared.with_mutex(link.collector_threads, { mut ts => ts.len() })
-    release_link(move link)
-    let out: std.sync.Channel<C> = std.sync.Channel<C>.unbounded()
-    std.Vec.drain_with(move r.tasks, { move t =>
-        match move t {
-            .Producer { src, link, pending, done } => {
-                release_link(move link)
-                match move pending {
-                    .Some(x) => drop_item(move x),
-                    .None => (),
-                }
-            },
-            .Collector { c, link, done } => {
-                release_link(move link)
-                match out.try_send(move c) {
-                    .Ok(()) => (),
-                    .Err(.Full { item }) => drop_collector(move item),
-                    .Err(.Closed { item }) => drop_collector(move item),
-                }
-            },
-        }
-    })
-    let got = std.sync.Channel.into_vec(move out)
-    // exactly one collector task
-    let sink: std.sync.Channel<C> = std.sync.Channel<C>.unbounded()
-    std.Vec.drain_with(move got, { move c =>
-        match sink.try_send(move c) {
-            .Ok(()) => (),
-            .Err(.Full { item }) => drop_collector(move item),
-            .Err(.Closed { item }) => drop_collector(move item),
-        }
-    })
-    let last = std.sync.Channel.into_vec(move sink)
-    let result = take_one(move last)
-    Collected<C> { collector: result, full_waits: full, producer_threads: pt, collector_threads: ct }
-}
-
 priv fn drop_collector<C: ?Discard>(move c: C) {
     let sink = std.sync.Channel<C>.unbounded()
     match sink.try_send(move c) {
@@ -389,6 +508,169 @@ priv fn drop_collector<C: ?Discard>(move c: C) {
         .Err(.Closed { item }) => drop_collector(move item),
     }
     std.Vec.drain_with(std.sync.Channel.into_vec(move sink), { move y => drop_collector(move y) })
+}
+
+/// Runs the flow: producer (task 0) and collector (task 1) are cooperative green tasks on
+/// `pool_size` OS workers connected by a bounded channel. `src` is borrowed by view across
+/// workers (requiring `S: std.Shareable`), and `LogSink` is drained into `std.Log` immediately
+/// after each producer step on the exact worker thread that produced the record.
+pub fn Flow.collect<T: std.Portable + std.Storable + std.Clone, S: CxSource<T> + std.Shareable, C: Collector<T> + std.Storable + std.Portable + ?Discard>(move f: Flow<T, S>, move c: C) -> Collected<C> needs { std.tasks.Tasks, std.Log } {
+    let src = f.src
+    let w = if f.pool_size == 0 { 1 } else { f.pool_size }
+    let link = Link<T> {
+        ch: std.sync.Shared.new_mutex(std.sync.Channel<T>.new(f.capacity)),
+        full_waits: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        producer_threads: std.sync.Shared.new_mutex([]),
+        collector_threads: std.sync.Shared.new_mutex([]),
+    }
+    let logs = LogSink.new()
+    let prod = std.sync.Shared.new_mutex(ProducerState<T> {
+        cur: FlowCursor { pos: 0, emitted: 0 },
+        pending: Option<T>.None,
+        steps: 0,
+        done: false,
+    })
+    let col = std.sync.Shared.new_mutex(CollectorState<C> {
+        c: Option.Some(move c),
+        steps: 0,
+        done: false,
+    })
+    let ready = std.sync.Shared.new(std.sync.Channel<u64>.unbounded())
+    std.sync.Shared.with(ready, { ch =>
+        let _ = ch.try_send(0u64)
+        let _ = ch.try_send(1u64)
+    })
+    let live = std.sync.Shared.new(std.sync.Atomic.new(2u64))
+
+    scope {
+        std.tasks.for_n_unordered(w, w) { worker =>
+            loop {
+                let got = std.sync.Shared.with(ready, { ch => match try ch.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
+                match got {
+                    .None => break,
+                    .Some(id) => {
+                        if id == 0 {
+                            note_thread(link.producer_threads)
+                            let (skip, cur0, pend0, step_num) = std.sync.Shared.with_mutex(prod, { mut ps =>
+                                if ps.done {
+                                    (true, ps.cur, Option<T>.None, ps.steps)
+                                } else {
+                                    ps.steps += 1
+                                    (false, ps.cur, std.Option.take(mut ps.pending), ps.steps)
+                                }
+                            })
+                            if !skip {
+                                let cx = green.Cx { id: 0, worker: worker, step: step_num }
+                                let cur = cur0
+                                let pending = move pend0
+                                let finished = false
+                                if pending is .None {
+                                    pending = src.next_cx(cx, logs, mut cur)
+                                    if pending is .None {
+                                        std.sync.Shared.with_mutex(link.ch, { mut ch => std.sync.Channel.close(ch) })
+                                        finished = true
+                                    }
+                                }
+                                let next_pend: Option<T> = Option<T>.None
+                                if !finished {
+                                    match move pending {
+                                        .Some(x) => {
+                                            let sent = std.sync.Shared.with_mutex(link.ch, { mut ch => ch.try_send(move x) })
+                                            match sent {
+                                                .Ok(()) => (),
+                                                .Err(.Full { item }) => {
+                                                    std.sync.Shared.with(link.full_waits, { a => let _ = a.fetch_add(1, std.sync.Ordering.Relaxed) })
+                                                    next_pend = Option.Some(move item)
+                                                },
+                                                .Err(.Closed { item }) => {
+                                                    drop_item(move item)
+                                                    finished = true
+                                                },
+                                            }
+                                        },
+                                        .None => { finished = true },
+                                    }
+                                }
+                                LogSink.drain(logs)
+                                std.sync.Shared.with_mutex(prod, { mut ps =>
+                                    ps.cur = cur
+                                    ps.pending = move next_pend
+                                    if finished { ps.done = true }
+                                })
+                                if finished {
+                                    let prev = std.sync.Shared.with(live, { a => a.fetch_sub(1, std.sync.Ordering.AcqRel) })
+                                    if prev == 1 { std.sync.Shared.with(ready, { ch => std.sync.Channel.close(ch) }) }
+                                } else {
+                                    std.sync.Shared.with(ready, { ch => let _ = ch.try_send(0u64) })
+                                }
+                            }
+                        } else {
+                            note_thread(link.collector_threads)
+                            let finished = std.sync.Shared.with_mutex(col, { mut cs =>
+                                if cs.done {
+                                    true
+                                } else {
+                                    cs.steps += 1
+                                    let recv = std.sync.Shared.with_mutex(link.ch, { mut ch => ch.try_recv() })
+                                    match move recv {
+                                        .Ok(x) => {
+                                            let opt_c = std.Option.take(mut cs.c)
+                                            match move opt_c {
+                                                .Some(col_v) => {
+                                                    Collector.accept(mut col_v, x.clone())
+                                                    let old = std.mem.replace(mut cs.c, Option.Some(move col_v))
+                                                    match move old { .Some(v) => drop_collector(move v), .None => () }
+                                                },
+                                                .None => (),
+                                            }
+                                            false
+                                        },
+                                        .Err(.Empty) => false,
+                                        .Err(.Closed) => {
+                                            cs.done = true
+                                            true
+                                        },
+                                    }
+                                }
+                            })
+                            if finished {
+                                let prev = std.sync.Shared.with(live, { a => a.fetch_sub(1, std.sync.Ordering.AcqRel) })
+                                if prev == 1 { std.sync.Shared.with(ready, { ch => std.sync.Channel.close(ch) }) }
+                            } else {
+                                std.sync.Shared.with(ready, { ch => let _ = ch.try_send(1u64) })
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    LogSink.drain(logs)
+    LogSink.release(move logs)
+    let full = std.sync.Shared.with(link.full_waits, { a => a.load(std.sync.Ordering.Acquire) })
+    let pt = std.sync.Shared.with_mutex(link.producer_threads, { mut ts => ts.len() })
+    let ct = std.sync.Shared.with_mutex(link.collector_threads, { mut ts => ts.len() })
+    release_link(move link)
+    std.sync.Shared.release_mutex_with(move prod, { move ps =>
+        match move ps.pending { .Some(x) => drop_item(move x), .None => () }
+    })
+    let out_ch = std.sync.Channel<C>.unbounded()
+    std.sync.Shared.release_mutex_with(move col, { move cs =>
+        match move cs.c {
+            .Some(cv) => match out_ch.try_send(move cv) {
+                .Ok(()) => (),
+                .Err(.Full { item }) => drop_collector(move item),
+                .Err(.Closed { item }) => drop_collector(move item),
+            },
+            .None => (),
+        }
+    })
+    std.sync.Shared.release_with(move ready, { move ch => let _ = std.sync.Channel.into_vec(move ch) })
+    std.sync.Shared.release_with(move live, { move a => let _ = std.sync.Atomic.into_inner(move a) })
+    let got = std.sync.Channel.into_vec(move out_ch)
+    let result = take_one(move got)
+    Collected<C> { collector: result, full_waits: full, producer_threads: pt, collector_threads: ct }
 }
 
 /// Takes the single collector out of a one-element vector.
@@ -426,9 +708,17 @@ pub fn ListCollector.items<T: std.Portable + ?Discard>(move s: ListCollector<T>)
 }
 
 /// Collects every value into a list.
-pub fn Flow.to_list<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable>(move f: Flow<T, S>) -> Vec<T> needs { std.tasks.Tasks } {
+pub fn Flow.to_list<T: std.Portable + std.Storable + std.Clone, S: CxSource<T> + std.Shareable>(move f: Flow<T, S>) -> Vec<T> needs { std.tasks.Tasks, std.Log } {
     let r = f.collect(ListCollector<T> { items: std.sync.Channel<T>.unbounded() })
     ListCollector.items(move r.collector)
+}
+
+/// Folds values from the left into `init` using a plain function.
+pub fn Flow.fold<T: std.Portable + std.Storable + std.Clone, A: std.Storable, S: CxSource<T> + std.Shareable>(move f: Flow<T, S>, move init: A, folder: fn(move A, move T) -> A) -> A needs { std.tasks.Tasks, std.Log } {
+    let items = f.to_list()
+    let acc = move init
+    for x in items { acc = folder(move acc, x.clone()) }
+    acc
 }
 
 pub struct FoldCollector<A, T, F> {
@@ -443,8 +733,8 @@ impl<A: std.Storable, T, F: Folder<A, T> + std.Storable> Collector<T> for FoldCo
     }
 }
 
-/// Folds values from the left into `init`.
-pub fn Flow.fold<T: std.Portable + std.Storable + std.Clone, A: std.Storable, S: Source<T> + std.Storable, F: Folder<A, T> + std.Storable>(move f: Flow<T, S>, move init: A, move folder: F) -> A needs { std.tasks.Tasks } {
+/// Folds values from the left into `init` using a stateful `Folder` trait struct.
+pub fn Flow.fold_op<T: std.Portable + std.Storable + std.Clone, A: std.Storable + std.Portable, S: CxSource<T> + std.Shareable, F: Folder<A, T> + std.Storable + std.Portable>(move f: Flow<T, S>, move init: A, move folder: F) -> A needs { std.tasks.Tasks, std.Log } {
     let r = f.collect(FoldCollector<A, T, F> { acc: move init, f: move folder, elem: .None })
     r.collector.acc
 }

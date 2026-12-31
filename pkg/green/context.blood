@@ -98,7 +98,8 @@ pub layer WithThread: std.Log needs { std.Log } {
 /// `date-time | worker N | thread TID | message`
 ///
 /// The thread id is read here, when the entry is formatted; the worker
-/// index comes from the event's `worker` field. The event is forwarded downstream with the
+/// index comes from the event's `worker` field. Records without that field render as `worker main`.
+/// The event is forwarded downstream with the
 /// `os_thread` field added, so a sink stacked below also records it.
 /// Wraps `needs { std.Log }` so it can be stacked with other sinks such as `log.File(...)`,
 /// `log.Stderr(...)`, `log.Ring(...)`, or `log.Filter(...)` in a `provide` block.
@@ -120,7 +121,7 @@ pub layer LineLog: std.Log needs { std.Log, std.sys.Stdio, std.sys.Clock } {
                 _ => (),
             }
         }
-        let w_str = if has_worker { "worker ${worker}" } else { "worker -" }
+        let w_str = if has_worker { "worker ${worker}" } else { "worker main" }
         let line = "${ts} | ${w_str} | thread ${os_tid} | ${msg}\n"
         match try std.sys.Stdio.write_out(line) { .Ok(()) => (), .Err(_) => () }
         std.Log.emit(level, target, ctx, msg, with_thread_field(fields, os_tid))

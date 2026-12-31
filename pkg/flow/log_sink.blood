@@ -1,0 +1,86 @@
+/// Value-level log sink for fn-pointer Flow operators.
+///
+/// Stored `fn(...)` values in Blood carry no ambient `needs { std.Log }`, so `on_each_cx`
+/// receives a `LogSink` handle by view and pushes `LogRecord` values (carrying `Cx` fields:
+/// `task`, `worker`, `step`, plus level and message — never an OS thread id).
+///
+/// The flow worker loop drains `LogSink` into `std.Log` immediately after each step on the
+/// same pool worker thread. Under `green.Console` (`green.LineLog`), the OS thread handle is
+/// read at drain time and formatted as `date-time | worker N | thread TID | message`.
+namespace flow
+
+/// One queued log entry captured by a pure fn operator.
+pub struct LogRecord {
+    pub level: std.log.Level,
+    pub task: u64,
+    pub worker: u64,
+    pub step: u64,
+    pub msg: str,
+}
+
+/// Shareable value-level sink passed by view into `on_each_cx` and `catch_err_cx`.
+pub struct LogSink {
+    pub ch: std.sync.Shared<std.sync.Mutex<std.sync.Channel<LogRecord>>>,
+}
+
+pub fn LogSink.new() -> LogSink {
+    LogSink {
+        ch: std.sync.Shared.new_mutex(std.sync.Channel<LogRecord>.unbounded()),
+    }
+}
+
+pub fn LogSink.share(sink: LogSink) -> LogSink {
+    LogSink { ch: std.sync.Shared.share(sink.ch) }
+}
+
+pub fn LogSink.release(move sink: LogSink) {
+    std.sync.Shared.release_mutex_with(move sink.ch, { move ch =>
+        let _ = std.sync.Channel.into_vec(move ch)
+    })
+}
+
+/// Enqueues a log record carrying `cx`'s `task`, `worker`, and `step` fields.
+pub fn LogSink.log(sink: LogSink, level: std.log.Level, cx: green.Cx, msg: str) {
+    let rec = LogRecord { level: level, task: cx.id, worker: cx.worker, step: cx.step, msg: msg.clone() }
+    std.sync.Shared.with_mutex(sink.ch, { mut ch =>
+        let _ = ch.try_send(move rec)
+    })
+}
+
+pub fn LogSink.info(sink: LogSink, cx: green.Cx, msg: str) {
+    LogSink.log(sink, std.log.Level.Info, cx, msg)
+}
+
+pub fn LogSink.debug(sink: LogSink, cx: green.Cx, msg: str) {
+    LogSink.log(sink, std.log.Level.Debug, cx, msg)
+}
+
+pub fn LogSink.warn(sink: LogSink, cx: green.Cx, msg: str) {
+    LogSink.log(sink, std.log.Level.Warn, cx, msg)
+}
+
+pub fn LogSink.error(sink: LogSink, cx: green.Cx, msg: str) {
+    LogSink.log(sink, std.log.Level.Error, cx, msg)
+}
+
+/// Drains all queued records into `std.Log` on the calling thread.
+pub fn LogSink.drain(sink: LogSink) needs { std.Log } {
+    loop {
+        let next = std.sync.Shared.with_mutex(sink.ch, { mut ch =>
+            match ch.try_recv() {
+                .Ok(r) => Option.Some(move r),
+                .Err(_) => Option<LogRecord>.None,
+            }
+        })
+        match move next {
+            .None => break,
+            .Some(r) => {
+                std.Log.log(r.level, "", r.msg, [
+                    .Uint("task", r.task),
+                    .Uint("worker", r.worker),
+                    .Uint("step", r.step),
+                ])
+            },
+        }
+    }
+}

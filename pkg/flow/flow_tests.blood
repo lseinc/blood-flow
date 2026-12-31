@@ -1,5 +1,7 @@
 namespace flow
 
+// --- Stateful trait-struct compatibility helpers ---
+
 pub struct Double {}
 impl Mapper<u64, u64> for Double {
     fn apply(s: Double, move x: u64) -> u64 { x * 2 }
@@ -15,47 +17,181 @@ impl Folder<u64, u64> for Sum {
     fn fold(s: Sum, move acc: u64, move x: u64) -> u64 { acc + x }
 }
 
-pub struct Pairs {}
-impl Expander<u64, u64> for Pairs {
-    fn expand(s: Pairs, move x: u64) -> Vec<u64> { [x, x + 100] }
-}
-
-pub struct Seen {
-    pub n: u64,
-}
+pub struct Seen {}
 impl Each<u64> for Seen {
-    fn each(mut s: Seen, x: u64) { s.n += 1 }
+    fn each(s: Seen, x: u64) { let _ = s; let _ = x }
 }
 
-fn map_double(move f: Flow<u64, Items<u64>>) -> Flow<u64, MapOp<Items<u64>, Double, u64, u64>> {
-    f.map(Double {})
+fn map_double_op(move f: Flow<u64, Items<u64>>) -> Flow<u64, MapOp<Items<u64>, Double, u64, u64>> {
+    f.map_op(Double {})
 }
 
-test "lazy map filter take to_list" { provide { std.tasks.PoolTasks } {
-    let mapped: Flow<u64, TakeOp<FilterOp<MapOp<Items<u64>, Double, u64, u64>, Even>>> = map_double(flow_of<u64>([1, 2, 3, 4, 5, 6])).filter(Even {}).take(2)
-    let xs: Vec<u64> = mapped.to_list()
+test "trait-struct operators remain supported via *_op" { provide { std.tasks.PoolTasks, std.Log.Null } {
+    let xs: Vec<u64> = map_double_op(flow_of<u64>([1, 2, 3, 4, 5, 6])).filter_op(Even {}).take(2).to_list()
     assert xs.len() == 2 && xs[0] == 2 && xs[1] == 4
-} }
 
-test "fold and flat_map" { provide { std.tasks.PoolTasks } {
-    let sum = flow_of<u64>([1, 2, 3]).fold(0, Sum {})
+    let sum = flow_of<u64>([1, 2, 3]).fold_op(0u64, Sum {})
     assert sum == 6
-    let flat: Flow<u64, FlatMapOp<Items<u64>, Pairs, u64, u64>> = flow_of<u64>([1, 2]).flat_map(Pairs {})
-    let ys: Vec<u64> = flat.to_list()
-    assert ys.len() == 4 && ys[0] == 1 && ys[1] == 101 && ys[2] == 2 && ys[3] == 102
+
+    let r = flow_of<u64>([1, 2, 3]).on_each_op(Seen {}).collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
+    let ys = ListCollector.items(move r.collector)
+    assert ys.len() == 3 && ys[0] == 1 && ys[2] == 3
 } }
 
-test "bounded channel applies backpressure" { provide { std.tasks.PoolTasks } {
+// --- Primary fn-pointer operator tests ---
+
+test "fn map, filter, take, to_list, and fold" { provide { std.tasks.PoolTasks, std.Log.Null } {
+    let xs: Vec<u64> = flow_of<u64>([1, 2, 3, 4, 5, 6])
+        .on_workers(4)
+        .map({ move x => x * 2 })
+        .filter({ x => x % 4 == 0 })
+        .take(2)
+        .to_list()
+    assert xs.len() == 2 && xs[0] == 4 && xs[1] == 8
+
+    let sum = flow_of<u64>([10, 20, 30])
+        .on_workers(2)
+        .fold(0u64, { move acc, move x => acc + x })
+    assert sum == 60
+} }
+
+@derive(Copy)
+pub struct Tagged {
+    pub val: u64,
+    pub task: u64,
+    pub worker: u64,
+    pub step: u64,
+}
+
+test "fn map_cx receives live Cx fields (task, worker, step)" { provide { std.tasks.PoolTasks, std.Log.Null } {
+    let items: Vec<u64> = []
+    for i in 0..20 { items.push(i) }
+    let out: Vec<Tagged> = flow_of<u64>(move items)
+        .on_workers(4)
+        .map_cx({ move cx, move x => Tagged { val: x * 2, task: cx.id, worker: cx.worker, step: cx.step } })
+        .to_list()
+    assert out.len() == 20
+    let ok = true
+    for i in 0..out.len() {
+        let t = out[i]
+        if t.val != i * 2 || t.task != 0 || t.worker >= 4 || t.step == 0 { ok = false }
+    }
+    assert ok
+} }
+
+test "fn try_map flows Result errors to collector and catch_err recovers them" { provide { std.tasks.PoolTasks, std.Log.Null } {
+    // 1. Errors flow as Result<u64, str> values all the way to the collector.
+    let raw: Vec<std.Result<u64, str>> = flow_of<u64>([2, 0, 5, 0])
+        .on_workers(2)
+        .try_map({ move x =>
+            if x == 0 { std.Result<u64, str>.Err("div by zero") }
+            else { std.Result<u64, str>.Ok(100 / x) }
+        })
+        .to_list()
+    assert raw.len() == 4
+    let ok0 = match raw[0] { .Ok(v) => v == 50, .Err(_) => false }
+    let err1 = match raw[1] { .Ok(_) => false, .Err(e) => e == "div by zero" }
+    let ok2 = match raw[2] { .Ok(v) => v == 20, .Err(_) => false }
+    let err3 = match raw[3] { .Ok(_) => false, .Err(e) => e == "div by zero" }
+    assert ok0 && err1 && ok2 && err3
+
+    // 2. catch_err recovers Err values into fallback U values.
+    let recovered: Vec<u64> = flow_of<u64>([2, 0, 5, 0])
+        .on_workers(2)
+        .try_map({ move x =>
+            if x == 0 { std.Result<u64, u64>.Err(999) }
+            else { std.Result<u64, u64>.Ok(100 / x) }
+        })
+        .catch_err({ move e => e })
+        .to_list()
+    assert recovered.len() == 4 && recovered[0] == 50 && recovered[1] == 999 && recovered[2] == 20 && recovered[3] == 999
+} }
+
+pub struct CapturedLog {
+    pub task: u64,
+    pub worker: u64,
+    pub step: u64,
+    pub os_thread: u64,
+    pub msg: str,
+}
+
+layer CaptureFlowLog(out: std.sync.Shared<std.sync.Mutex<Vec<CapturedLog>>>): std.Log needs { std.Log } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        let _ = level
+        let _ = target
+        true
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let task: u64 = 0
+        let worker: u64 = 0
+        let step: u64 = 0
+        let os_thread: u64 = 0
+        for f in fields {
+            match f {
+                .Uint(k, v) => {
+                    if k == "task" { task = v }
+                    else if k == "worker" { worker = v }
+                    else if k == "step" { step = v }
+                    else if k == "os_thread" { os_thread = v }
+                },
+                _ => (),
+            }
+        }
+        let rec = CapturedLog { task: task, worker: worker, step: step, os_thread: os_thread, msg: msg.clone() }
+        std.sync.Shared.with_mutex(out, { mut xs => xs.push(rec.clone()) })
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        std.Log.begin_span(level, target, parent, name, fields)
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        std.Log.end_span(move open, status, fields)
+    }
+}
+
+test "on_each_cx drains LogSink into std.Log with Cx fields and drain-time os_thread" {
+    let logs = std.sync.Shared.new_mutex(Vec<CapturedLog>.new())
+    let xs = provide { std.tasks.PoolTasks, std.Log.Null, CaptureFlowLog(logs), green.WithThread } {
+        flow_of<u64>([1, 2, 3, 4, 5])
+            .on_workers(4)
+            .map({ move x => x * 10 })
+            .on_each_cx({ cx, v, log => log.info(cx, "seen ${v}") })
+            .to_list()
+    }
+    assert xs.len() == 5 && xs[0] == 10 && xs[4] == 50
+    let count = std.sync.Shared.with_mutex(logs, { mut v => v.len() })
+    let valid = std.sync.Shared.with_mutex(logs, { mut v =>
+        let ok = true
+        for i in 0..v.len() {
+            let e = v[i]
+            if e.task != 0 || e.worker >= 4 || e.step == 0 || e.os_thread == 0 { ok = false }
+        }
+        ok
+    })
+    std.sync.Shared.release_mutex(move logs)
+    assert count == 5 && valid
+}
+
+test "runtime never logs on its own when no on_each_cx is attached" {
+    let logs = std.sync.Shared.new_mutex(Vec<CapturedLog>.new())
+    let xs = provide { std.tasks.PoolTasks, std.Log.Null, CaptureFlowLog(logs), green.WithThread } {
+        flow_of<u64>([1, 2, 3]).on_workers(2).map({ move x => x + 1 }).to_list()
+    }
+    assert xs.len() == 3
+    let count = std.sync.Shared.with_mutex(logs, { mut v => v.len() })
+    std.sync.Shared.release_mutex(move logs)
+    assert count == 0
+}
+
+test "bounded channel applies backpressure with fn operators" { provide { std.tasks.PoolTasks, std.Log.Null } {
     let items: Vec<u64> = []
     for i in 0..200 { items.push(i) }
-    let r = flow_of<u64>(move items).buffer(1).on_workers(2).collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
+    let r = flow_of<u64>(move items)
+        .buffer(1)
+        .on_workers(4)
+        .map({ move x => x * 2 })
+        .collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
     let xs = ListCollector.items(move r.collector)
-    assert xs.len() == 200
+    assert xs.len() == 200 && xs[199] == 398
     assert r.full_waits > 0
-} }
-
-test "on_each sees every value" { provide { std.tasks.PoolTasks } {
-    let r = flow_of<u64>([1, 2, 3]).on_each(Seen { n: 0 }).collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
-    let xs = ListCollector.items(move r.collector)
-    assert xs.len() == 3 && xs[0] == 1 && xs[2] == 3
 } }

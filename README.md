@@ -9,6 +9,39 @@ Trait-based and service-based green threads (`pkg/green`), a readiness reactor f
 
 Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs here will change with the language.
 
+
+## Fn-pointer Flow operators (primary Flow API)
+
+With a Blood compiler built from `lseinc/blood@shareable-closures` (commit `8604877`, which treats
+capture-free `fn(...)` values as `Portable + Shareable + Scoped`), `pkg/flow` supports plain
+function-pointer operators directly on `Flow<T, S>` without per-operator trait structs:
+
+- `map(fn(move T) -> U)`
+- `filter(fn(T) -> bool)`
+- `map_cx(fn(move green.Cx, move T) -> U)` — receives live `Cx` (`id`, `worker`, `step`; OS thread id is never stored)
+- `on_each(fn(T) -> ())`, `on_each_cx(fn(green.Cx, T, LogSink) -> ())` — pushes `LogRecord`s into a value-level `LogSink`; the worker loop drains them into `std.Log` immediately after each step on the same worker thread
+- `try_map(fn(move T) -> std.Result<U, E>)` and `catch_err(fn(move E) -> U)` — errors flow as `Result` values down the pipeline
+- `take(n)`, `buffer(capacity)`, `on_workers(pool_size)`, `to_list()`, `fold(init, fn(move A, move T) -> A)`, `collect(collector)`
+
+The runtime never logs on its own; only records pushed by user `on_each_cx` lambdas are emitted.
+Existing trait-struct operators remain available via `map_op`, `filter_op`, `on_each_op`, and
+`fold_op`, and `green.TaskStep` / `green.StatePort` remain intact.
+
+### Patched compiler setup
+
+The durable patched compiler + `std-store` on this box live at `/workspace/blood-patched/`.
+Use `tools/patched-blood.sh` to build or invoke it:
+
+```sh
+./tools/patched-blood.sh --build   # builds from /workspace/blood (lseinc/blood@shareable-closures)
+./tools/patched-blood.sh check
+./tools/patched-blood.sh test
+./tools/patched-blood.sh build examples.hundred_items_fn.main -o /tmp/hundred_items_fn && /tmp/hundred_items_fn
+```
+
+Note: stock Blood 0.0.28 rejects fn-pointer Flow pipelines with `no impl of Shareable` because
+`TyNode.Fn` is `CrossingNode.One` in 0.0.28.
+
 ## Package layout
 
 ```
@@ -18,8 +51,10 @@ pkg/green/
   context.blood                 Cx, Cx.log_*, WithThread, LineLog, Console
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
+  scope.blood                   Scope, ScopeBody, ScopeLog, DelayStep, non-blocking delay
   runtime_tests.blood
   service_tests.blood
+  scope_tests.blood
   reactor/
     reactor.blood               Reactor, Waiter, poll_once, wait, reactive read / write
     poller.blood                PollerThread and run_green_io
@@ -33,6 +68,8 @@ examples/
   package.blood                 package "examples"
   green_flow.blood              runnable flow demo (default binary)
   hundred_items.blood           100 concurrent green tasks logging live via std.Log
+  hundred_items_fn.blood        100 items through a fn-pointer Flow on 4 workers
+  countdown.blood               Kotlin coroutineScope/launch/delay 100-task countdown (~2.7s on 4 workers)
 ```
 
 ## Build and test
@@ -55,6 +92,27 @@ Build and run the flow demo:
 
 ```sh
 cd examples && blood build && ./green_flow
+```
+
+Build and run the Kotlin-style 100-task countdown demo (non-blocking `Scope` + `delay`):
+
+```sh
+./tools/patched-blood.sh build examples.countdown.main -o /tmp/countdown && /tmp/countdown
+```
+
+Launches 100 green tasks on a 4-worker pool with `delay(3000 - i * 300)` ms (`i >= 10` clamp to 0
+and complete immediately; tasks `9..1` wake at 0.3s..2.7s in reverse order without blocking any OS
+worker thread), then logs `Liftoff!` through `std.Log` from `main` under `green.Console`.
+`green.LineLog` supplies the date-time, worker, and thread id; the example appends the elapsed
+time to each message. `ScopeLog.now_ns` gives each task step its monotonic start time.
+
+```
+2026-12-31T16:29:30.880820283Z | worker 0 | thread 140576932427392 | Countdown: 11 after 0.000s
+...
+2026-12-31T16:29:31.181022976Z | worker 1 | thread 140576922920576 | Countdown: 9 after 0.300s
+...
+2026-12-31T16:29:33.580936308Z | worker 1 | thread 140576922920576 | Countdown: 1 after 2.700s
+2026-12-31T16:29:33.582973562Z | worker main | thread 140576944429440 | Liftoff! after 2.702s
 ```
 
 Build and run the 100-item green-thread tracing demo:
@@ -166,7 +224,8 @@ never stored, they are read when a log entry is created.
 `green.LineLog` is a `std.Log` layer (`needs { std.Log, std.sys.Stdio, std.sys.Clock }`) that
 formats each event on the calling thread as `date-time | worker N | thread TID | message` and
 forwards it to the underlying `std.Log` layer. It takes the worker index from the event's `worker`
-field and reads the thread id itself while formatting the line. It also
+field and reads the thread id itself while formatting the line. Records without a `worker` field,
+such as those logged directly from `main`, are rendered with `worker main`. It also
 adds `.Uint("os_thread", tid)` to the forwarded event.
 
 `green.WithThread` is a small `std.Log` layer (`needs { std.Log }`) that does only that:

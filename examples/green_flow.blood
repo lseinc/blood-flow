@@ -1,28 +1,13 @@
-/// Demo: cold flows whose producer and collector are green tasks on a pool of OS threads.
+/// Demo: cold flows using fn-pointer operators and trait-struct operators on a worker pool.
 namespace examples.green_flow
 
-pub struct Double {}
-impl flow.Mapper<u64, u64> for Double {
-    fn apply(s: Double, move x: u64) -> u64 { x * 2 }
-}
-
-pub struct Even {}
-impl flow.Predicate<u64> for Even {
-    fn accepts(s: Even, x: u64) -> bool { x % 2 == 0 }
-}
-
-pub struct Sum {}
-impl flow.Folder<u64, u64> for Sum {
-    fn fold(s: Sum, move acc: u64, move x: u64) -> u64 { acc + x }
-}
-
-pub fn main() -> u8 needs { std.sys.Stdio } { provide { std.tasks.PoolTasks } {
-    let mapped: flow.Flow<u64, flow.MapOp<flow.Items<u64>, Double, u64, u64>> = flow.flow_of<u64>([1, 2, 3, 4, 5]).map(Double {})
-    let values: Vec<u64> = mapped.filter(Even {}).to_list()
-    let out = "doubled, then even: ${std.text.show(values)}\n"
-    let sum = flow.flow_of<u64>([1, 2, 3, 4]).fold(0, Sum {})
-    let text = "${out}sum: ${sum}\n"
-    match try std.sys.Stdio.write_out(text) { .Ok(()) => (), .Err(_) => return 1 }
-    0
-}
-}
+pub fn main() -> u8 needs { std.sys.Stdio } { provide { std.tasks.PoolTasks, std.Log.Null } {
+    let values: Vec<u64> = flow.flow_of<u64>([1, 2, 3, 4, 5])
+        .on_workers(2)
+        .map({ move x => x * 2 })
+        .filter({ x => x % 4 == 0 })
+        .to_list()
+    let sum = flow.flow_of<u64>([1, 2, 3, 4]).fold(0u64, { move acc, move x => acc + x })
+    let text = "doubled, then div-by-4: ${std.text.show(values)}\nsum: ${sum}\n"
+    match try std.sys.Stdio.write_out(text) { .Ok(()) => 0, .Err(_) => 1 }
+} }
