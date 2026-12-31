@@ -1,39 +1,28 @@
-/// Example: green threads, the reactor, and a Flow pipeline.
+/// Demo: cold flows whose producer and collector are green tasks on a pool of OS threads.
 namespace examples.green_flow
 
-fn countdown(state: u64) -> green.StepResult {
-    if state <= 1 {
-        green.StepResult { outcome: .Done, state: 0 }
-    } else {
-        green.StepResult { outcome: .Yield, state: state - 1 }
-    }
+pub struct Double {}
+impl flow.Mapper<u64, u64> for Double {
+    fn apply(s: Double, move x: u64) -> u64 { x * 2 }
 }
 
-fn even(x: u64) -> bool { x % 2 == 0 }
-fn square(move x: u64) -> u64 { x * x }
-
-fn numbers(move e: flow.Emitter<u64>) -> flow.Emitter<u64> {
-    for i in 1..=6 { e.emit(i) }
-    e
+pub struct Even {}
+impl flow.Predicate<u64> for Even {
+    fn accepts(s: Even, x: u64) -> bool { x % 2 == 0 }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Threads } {
-    let out = ""
-    let rt = green.GreenRuntime.new(2)
-    rt.start()
-    let _ = rt.spawn(countdown, 3)
-    let _ = rt.spawn(countdown, 2)
-    let steps = rt.drive()
-    out.push("green steps: $steps\n")
-    green.GreenRuntime.shutdown(move rt)
+pub struct Sum {}
+impl flow.Folder<u64, u64> for Sum {
+    fn fold(s: Sum, move acc: u64, move x: u64) -> u64 { acc + x }
+}
 
-    let squares = flow.flow<u64>(numbers).filter_fn(even).map_fn(square)
-    let list = squares.to_list()
-    out.push("even squares: ${std.text.show(list)}\n")
-    let offset = 1000
-    let labels = squares.map { x => x + offset }
-    let n = labels.collect { move x => out.push("got $x\n") }
-    out.push("collected $n\n")
-    match try std.sys.Stdio.write_out(out) { .Ok(()) => (), .Err(_) => return 1 }
+pub fn main() -> u8 needs { std.sys.Stdio } { provide { std.tasks.PoolTasks } {
+    let mapped: flow.Flow<u64, flow.MapOp<flow.Items<u64>, Double, u64, u64>> = flow.flow_of<u64>([1, 2, 3, 4, 5]).map(Double {})
+    let values: Vec<u64> = mapped.filter(Even {}).to_list()
+    let out = "doubled, then even: ${std.text.show(values)}\n"
+    let sum = flow.flow_of<u64>([1, 2, 3, 4]).fold(0, Sum {})
+    let text = "${out}sum: ${sum}\n"
+    match try std.sys.Stdio.write_out(text) { .Ok(()) => (), .Err(_) => return 1 }
     0
+}
 }

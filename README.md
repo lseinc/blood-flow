@@ -4,11 +4,10 @@ This includes green threads over non-blocking I/O so we can do things similar to
 
 Any constructive comments appreciated.
 
-First pass: cooperative green threads (`pkg/green`), a readiness reactor for non-blocking I/O
+Trait-based green threads (`pkg/green`), a readiness reactor for non-blocking I/O
 (`pkg/green/reactor`), and cold Flow-style streams (`pkg/flow`) inspired by Kotlin Flow.
 
-Built and tested with **Blood 0.0.28** (release build of `anomalyco/blood` v0.0.28) on Linux x86-64.
-Blood is pre-alpha; APIs here will change with the language.
+Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs here will change with the language.
 
 ## Package layout
 
@@ -16,20 +15,21 @@ Blood is pre-alpha; APIs here will change with the language.
 workspace.blood                 members: pkg/**, examples
 pkg/green/
   package.blood                 package "green"
-  runtime.blood                 GreenRuntime, Task, Step, spawn / yield / park / wake / drive
+  runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   runtime_tests.blood
   reactor/
     reactor.blood               Reactor, Waiter, poll_once, wait, reactive read / write
-    poller.blood                PollerThread: dedicated poller OS thread
+    poller.blood                PollerThread and run_green_io
     reactor_tests.blood
     poller_tests.blood
 pkg/flow/
   package.blood                 package "flow", depends on green
-  flow.blood                    Flow<T>, Emitter, Sender, builders and operators
+  flow.blood                    Flow pipelines and trait operators
   flow_tests.blood
 examples/
   package.blood                 package "examples"
-  green_flow.blood              runnable demo
+  green_flow.blood              runnable flow demo (default binary)
+  hundred_items.blood           100 concurrent green tasks with live thread output
 ```
 
 ## Build and test
@@ -46,99 +46,83 @@ cd examples && blood build && ./green_flow
 `package.blood`). A file's namespace must match its path, e.g. `examples/green_flow.blood`
 declares `namespace examples.green_flow`.
 
+## Examples
+
+Build and run the flow demo:
+
+```sh
+cd examples && blood build && ./green_flow
+```
+
+Build and run the 100-item green-thread demo:
+
+```sh
+cd examples && blood build examples.hundred_items.main -o hundred_items && ./hundred_items
+```
+
+The second demo processes 100 items as green tasks on a pool of 4 workers. Each item yields twice.
+As the tasks run, main prints one line per step with the item number, pool worker index and real
+Linux OS thread id (from libc gettid, declared as FFI by the examples package). A summary at the
+end shows how much work each worker did.
+
 ## Design
 
-### Relevant Blood primitives
+### Green threads
 
-| Need | What Blood has | Where |
-|---|---|---|
-| OS threads | `std.sys.Thread.spawn(move arg, entry)`; `arg` must be `Portable`, entry cannot capture | `std/sys/thread.blood` |
-| Structured concurrency | `std.tasks` `scope`/`fork`/`all`/`race`, `CancelToken`, `PoolTasks` | `std/tasks.blood`, `docs/guide/concurrency.md` |
-| Channels | `std.sync.Channel<T>` linear MPMC, bounded or unbounded, `try_send`/`try_recv`/`recv_timeout`; `Sink.share` | `std/sync/channel.blood` |
-| Sharing across threads | `std.sync.Shared<T>` (atomic RC), `Mutex`, `Atomic` | `std/sync/shared.blood` |
-| Readiness polling | `std.sys.Poll` service: epoll on Linux, kqueue on macOS; `Poller.waker` / `Waker.wake` | `std/sys/poll.blood` |
-| io_uring | `std.sys.Uring` (socket accept/recv/send, poll) | `std/sys/uring.blood` |
-| Non-blocking sockets | `std.sys.Net.set_nonblocking`, `std.sys.Unix.pair_nonblocking`, `recv_upto`, `send_from`; `IoKind.WouldBlock` | `std/sys/net.blood`, `std/sys/unix.blood`, `std/sys.blood` |
-| Iterators | `std.Iter<T>`; lazy closure-holding iterator structs are blocked while closures are second-class | `std/iter.blood` |
-| Fibers | `std.tasks.fiber_*` exist only for the VM test engine; native `fiber_yield` is a no-op | `std/tasks.blood` |
+Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS threads.
 
-Two language limits shape everything below:
+- A task is a struct implementing `trait GreenTask { fn step(mut s: Self, cx: Cx) -> Step }`.
+  Its fields are its continuation. Tasks are **stackless state machines**: `step` does a bounded
+  amount of work and returns `Step.Yield`, `Step.Park { fd, writable }`, or `Step.Done`.
+- `run_green(pool_size, initial)` starts exactly `pool_size` worker threads with one
+  `std.tasks.for_n_unordered(pool_size, pool_size)`. There is no `fork` per task.
+- The ready queue is a shared `Channel<u64>` of task ids. A worker receives an id, steps that
+  task, and either re-enqueues it (`Yield`), leaves it parked (`Park`), or decrements the live
+  count (`Done`). When the live count reaches zero the ready queue is closed and workers exit.
+- Each task lives in its own slot behind its own `Mutex`, so steps of different tasks run in
+  parallel. The table lock is held only to look up a slot.
+- `Handle.spawn` adds a task before or while the scheduler runs. `Handle.wake` re-enqueues a
+  parked task. A wake that arrives before the task finishes parking is remembered.
+- Dispatch uses trait methods, not stored function pointers. Blood rejects runtime function
+  values inside parallel callbacks (`worker_violation`: captures must be `Shareable`).
 
-1. **Closures that capture cannot be stored.** Only capture-free `fn(T) -> R` values can live in
-   struct fields (`skills/blood/references/language.md`, Closures). There are no trait objects.
-2. **Function pointers cannot cross threads.** `fn` values are not `Portable` or `Shareable`, and
-   cannot be borrowed into a `fork` (`worker_violation`). Verified with small probes.
+### Flow
 
-### `green.GreenRuntime`
+Operators are trait structs that carry their own state:
 
-- Shared ready queue: `Shared<Channel<u64>>` of task ids. Task bodies live in a table owned by the
-  runtime on the owner thread.
-- `GreenRuntime.new(width)` sets the pool width (minimum 1). `start()` spawns `width` OS threads.
-  Each pool thread loops: receive an id from the ready queue, forward it to an execute queue.
-- `spawn(step, state)` stores a task and enqueues its id. A task is an explicit state machine:
-  `step: fn(u64) -> StepResult`, where the `u64` state is its continuation.
-- A step returns `.Done`, `.Yield` (continuation re-enqueued on the ready queue) or `.Park { fd }`.
-- `drive()` runs on the owner thread: it pops ids (from the execute queue when the pool runs) and
-  runs one step each, until nothing is runnable or every task is done or parked.
-- `wake(id)` unparks and re-enqueues a task.
-- `shutdown()` sends STOP to each pool thread, joins them and releases the channels.
+- `Mapper<T, U>`, `Predicate<T>`, `Each<T>`, `Expander<T, U>`, `Folder<A, T>`, `Collector<T>`.
+- Pipelines are nested generic structs (`MapOp`, `FilterOp`, `TakeOp`, `EachOp`, `FlatMapOp`)
+  implementing `Source<T>`. They are lazy and cold: nothing runs until `collect`, `to_list`, or `fold`.
+- `collect` starts two green tasks, a producer and a collector, connected by a bounded channel
+  (`buffer(n)`, default 64). The producer yields when the channel is full; the collector yields
+  when it is empty. `on_workers(pool_size)` sets the pool size. The collector state is returned to the caller.
+- One scheduler run holds one task type, so producer and collector are variants of `FlowTask`.
 
-Pool threads multiplex scheduling, not execution: because of limit 2, stored task bodies can only
-be called on the thread that owns the runtime.
+### Reactor
 
-### `green.reactor`
-
-- `Reactor.open()` opens a `std.sys.Poller`.
-- `Reactor.wait(fd, interest, task)` records a `Waiter` and registers/modifies the fd.
-- `Reactor.poll_once(timeout)` waits and returns the ids of tasks whose fds became ready.
-- `read` / `write` do one non-blocking `recv_upto` / `send_from`; on `WouldBlock` they register the
-  task with `Reactor.wait` and return `.Parked`, so the task returns `Step.Park`.
-- `PollerThread.start()` moves a reactor onto a dedicated OS thread. The owner sends
-  `Cmd.Park` / `Cmd.Stop` through a shared channel; the thread polls (5 ms slices) and posts ready
-  task ids to a wake channel that the owner drains with `drain_wakes`.
-
-### `flow.Flow<T>` and Kotlin Flow mapping
-
-| Kotlin | blood-flow | Notes |
-|---|---|---|
-| cold `Flow<T>` | `Flow<T>` = source + stored stages | reruns on every terminal call |
-| `flow { emit(x) }` | `flow(producer_fn)` with `Emitter.emit` | producer must be capture-free to be stored and rerun |
-| `flowOf(...)`, `emptyFlow()` | `flow_of(items)`, `empty()` | |
-| `collect { }` | `Flow.collect(collector)` | values pass through a bounded `Channel` of `capacity` |
-| `map`, `filter` | `map_fn`, `filter_fn` (lazy, capture-free `fn`); `map`, `filter` (eager, any closure, may change type) | see limitations |
-| `take`, `drop` | `take`, `drop` (lazy) | |
-| `flatMapConcat` | `flat_map` (eager) | |
-| `onEach` | `on_each_fn` (lazy), `on_each` (eager) | |
-| `fold`, `reduce`, `count`, `toList` | `fold`, `reduce`, `count`, `to_list` | |
-| `buffer(n)` | `buffer(capacity)` | sets channel capacity |
-| `channelFlow` | `channel_flow(capacity, producer)` with `Sender.send` | producer runs inline; see limitations |
-| `flowOn`, `conflate`, `SharedFlow`, `StateFlow`, `catch` | not in this pass | |
+A task parks by returning `Step.Park { fd, writable }`. The scheduler records the park and
+pushes a `ParkReq` to the reactor. A dedicated poller thread (`PollerThread`) waits with
+`std.sys.Poll` and wakes the task through a type-erased `Waker`, which re-enqueues its id into
+the ready queue. `run_green_io` starts the poller around a scheduler run. Descriptors are raw
+fd numbers; the reactor never closes them.
 
 ## Limitations
 
-- **No stackful fibers or continuations natively.** A green task cannot suspend in the middle of
-  arbitrary code; it is a state machine whose continuation is a `u64`.
-- **Task bodies run on the owner thread.** Pool threads only move task ids between queues, because
-  `fn` pointers cannot be sent to or shared with other threads.
-- **Capturing closures cannot be stored.** Lazy operators (`*_fn`) accept only capture-free
-  functions. The eager `map`/`filter`/`flat_map`/`on_each` accept capturing closures but run
-  immediately and materialize a list, so their closure side effects happen before collection.
-- **Backpressure is partial.** `collect` uses a bounded channel, but producer and collector are
-  interleaved on one thread: the producer fills the channel up to its bound, the collector drains
-  it, repeat. Nothing suspends.
-- **`channel_flow`** records emissions in an unbounded buffer on the calling thread.
-- **Reactor** registers raw fd numbers and never owns descriptors; it is level-triggered and
-  tested on Linux with Unix socket pairs. io_uring is not used.
-- `drive()` sleeps 1 ms at a time (up to 50 ms) while waiting for pool threads to forward ids.
-- Lint: the poller-thread test really sleeps (`sleep_in_test`).
-
-## Next steps
-
-1. Cancellation tokens for tasks and collectors.
-2. `flowOn` / concurrent `buffer` once Blood can move task bodies across threads, or with a
-   design where producers are enum-dispatched library code.
-3. `SharedFlow` / `StateFlow` on `Shared<Mutex<...>>` plus channels.
-4. Error channels (`catch`, `onCompletion`) using `fails` on collectors.
+- Tasks are stackless state machines. Blood has no native stackful fibers outside the VM
+  (`std.tasks.fiber_yield` is a no-op natively), so a task cannot suspend inside nested calls.
+- Operators are trait structs, not capturing lambdas. Capturing closures cannot be stored, and
+  function pointers cannot cross into worker callbacks.
+- `map` and `flat_map` often need the pipeline type written on a binding, because Blood does not
+  infer every operator type argument from the result alone.
+- Flow element types must be `Clone + Storable + Portable`. Pipeline sources must be `Discard`.
+- A trait `step` cannot declare `needs`, so a task cannot call `std.sys.Net` directly unless the
+  package declares the `.Net` capability. The poller test parks on a socket fd and lets the
+  poller observe readiness; the reactor's own read/write helpers still perform the I/O.
+- `flat_map` expands each value into a `Vec` when that value is pulled, rather than streaming a nested flow lazily.
+- Spawn while running works through `Handle.spawn`. If every task has already finished, the ready
+  queue is closed and a late spawn is not picked up.
+- The reactor is level-triggered and tested on Linux with Unix socket pairs. io_uring is not used.
+- Lint reports advice (`unmarked_copy`, one `shadowed_param`) and exits 0.
 
 ---
 Copyright 2026, Lucas Software Engineering, Inc.

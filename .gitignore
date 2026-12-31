@@ -7,6 +7,9 @@
 # BlueJ files
 *.ctxt
 
+# Intellij / JetBrains
+.idea/
+
 # Mobile Tools for Java (J2ME)
 .mtj.tmp/
 
@@ -28,6 +31,7 @@ replay_pid*
 
 # Blood build outputs and local caches
 /examples/green_flow
+/examples/hundred_items
 *.bc
 .blood/
 *.exe

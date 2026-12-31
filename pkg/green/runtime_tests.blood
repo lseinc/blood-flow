@@ -1,55 +1,168 @@
 namespace green
 
-/// Counts down: yields while state > 1, then finishes. Records visits in order via state.
-fn countdown(state: u64) -> StepResult {
-    if state <= 1 {
-        StepResult { outcome: .Done, state: 0 }
-    } else {
-        StepResult { outcome: .Yield, state: state - 1 }
+pub struct Trace {
+    pub log: Vec<u64>,
+    pub threads: Vec<u64>,
+}
+
+/// Counts up to `limit`, yielding after every step, recording task id and OS thread id.
+pub struct Counter {
+    pub id_tag: u64,
+    pub count: u64,
+    pub limit: u64,
+    pub trace: std.sync.Shared<std.sync.Mutex<Trace>>,
+    pub threads: Vec<u64>,
+}
+
+impl GreenTask for Counter {
+    fn step(mut s: Counter, cx: Cx) -> Step {
+        s.count += 1
+        let tid = std.perf.thread_id()
+        let tag = s.id_tag
+        std.sync.Shared.with_mutex(s.trace, { mut t => t.log.push(tag) })
+        let seen = false
+        for x in s.threads { if x == tid { seen = true } }
+        if !seen { s.threads.push(tid) }
+        std.sync.Shared.with_mutex(s.trace, { mut t =>
+            let known = false
+            for x in t.threads { if x == tid { known = true } }
+            if !known { t.threads.push(tid) }
+        })
+        if s.count >= s.limit { Step.Done } else { Step.Yield }
     }
 }
 
-fn once(state: u64) -> StepResult {
-    StepResult { outcome: .Done, state: state }
+fn counters(n: u64, limit: u64, move trace: std.sync.Shared<std.sync.Mutex<Trace>>) -> Vec<Counter> {
+    let v: Vec<Counter> = std.Vec.new_linear<Counter>()
+    for i in 0..n {
+        std.Vec.push_linear(mut v, Counter { id_tag: i, count: 0, limit: limit, trace: std.sync.Shared.share(trace), threads: [] })
+    }
+    std.sync.Shared.release_mutex(move trace)
+    v
 }
 
-test "spawn and drive runs tasks to completion on the owner thread" { provide { std.sys.Host } {
-    let rt = GreenRuntime.new(1)
-    let a = rt.spawn(countdown, 3)
-    let b = rt.spawn(once, 7)
-    let steps = rt.drive()
-    assert a == 0 && b == 1
-    assert steps == 4
-    let s = rt.stats()
-    assert s.spawned == 2 && s.yields == 2 && s.completed == 2
-    assert rt.all_done()
-    GreenRuntime.shutdown(move rt)
+fn release_counters(move ts: Vec<Counter>) {
+    std.Vec.drain_with(move ts, { move c => std.sync.Shared.release_mutex(move c.trace) })
+}
+
+test "many tasks multiplexed on a pool of workers, interleaved by Yield" { provide { std.tasks.PoolTasks } {
+    let trace = std.sync.Shared.new_mutex(Trace { log: [], threads: [] })
+    let r = run_green(3, counters(12, 20, std.sync.Shared.share(trace)))
+    let total = 0
+    for c in r.tasks { total += c.count }
+    let log = std.sync.Shared.with_mutex(trace, { mut t => t.log.clone() })
+    let threads = std.sync.Shared.with_mutex(trace, { mut t => t.threads.len() })
+    release_counters(move r.tasks)
+    std.sync.Shared.release_mutex(move trace)
+    assert total == 240
+    assert log.len() == 240
+    assert r.steps == 240
+    // 12 tasks on at most 3 workers
+    assert r.workers_used >= 1 && r.workers_used <= 3
+    assert threads == r.workers_used
+    // interleaving: some task yields and another task runs before it resumes
+    let switches: u64 = 0
+    for i in 1..log.len() { if log[i] != log[i - 1] { switches += 1 } }
+    assert switches > 0
 } }
 
-test "pool threads forward ready tasks to the execute queue" { provide { std.sys.Host, std.sys.Threads.Live } {
-    let rt = GreenRuntime.new(3)
-    rt.start()
-    assert rt.width() == 3
-    for i in 0..5 {
-        let _ = rt.spawn(countdown, i + 1)
+test "tasks run on more than one worker thread" { provide { std.tasks.PoolTasks } {
+    // Retry a few times: scheduling is nondeterministic, but with 8 busy tasks on 4 workers
+    // more than one worker should be used.
+    let best: u64 = 0
+    for _ in 0..20 {
+        let trace = std.sync.Shared.new_mutex(Trace { log: [], threads: [] })
+        let r = run_green(4, counters(8, 2000, std.sync.Shared.share(trace)))
+        if r.workers_used > best { best = r.workers_used }
+        release_counters(move r.tasks)
+        std.sync.Shared.release_mutex(move trace)
     }
-    let steps = rt.drive()
-    assert steps == 15
-    let s = rt.stats()
-    assert s.completed == 5
-    assert s.dispatched_by_pool == 15
-    assert rt.all_done()
-    GreenRuntime.shutdown(move rt)
+    assert best > 1
 } }
 
-test "parked tasks wait for wake" { provide { std.sys.Host } {
-    let rt = GreenRuntime.new(1)
-    let id = rt.spawn({ state => if state == 0 { StepResult { outcome: .Park { fd: 3 }, state: 1 } } else { StepResult { outcome: .Done, state: state } } }, 0)
-    let _ = rt.drive()
-    assert !rt.all_done()
-    assert rt.stats().parks == 1
-    rt.wake(id)
-    let _ = rt.drive()
-    assert rt.all_done()
-    GreenRuntime.shutdown(move rt)
-} }
+
+/// Parks once on fd 7, then finishes after being woken.
+pub struct Parker {
+    pub parked_once: bool,
+    pub finished: bool,
+}
+
+impl GreenTask for Parker {
+    fn step(mut s: Parker, cx: Cx) -> Step {
+        if !s.parked_once {
+            s.parked_once = true
+            Step.Park { fd: 7, writable: false }
+        } else {
+            s.finished = true
+            Step.Done
+        }
+    }
+}
+
+fn wake_later(move h: Handle<Parker>) -> u64 needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(20))
+    h.wake(0)
+    h.release()
+    0
+}
+
+test "parked task resumes after wake from another thread" { provide { std.tasks.PoolTasks, std.sys.Threads.Live, std.sys.Host } {
+    let tasks: Vec<Parker> = [Parker { parked_once: false, finished: false }]
+    let core = start_core(move tasks)
+    let h = Handle<Parker> { core: share_core(core) }
+    let spawned = std.sys.Thread.spawn(move h, wake_later)
+    scope {
+        std.tasks.for_n_unordered(2, 2) { i =>
+            worker_loop(share_core(core), i)
+        }
+    }
+    let joined = match spawned {
+        .Ok(t) => std.sys.Thread.join(move t),
+        .Err(e) => {
+            e.arg.release()
+            1
+        },
+    }
+    let r = finish_core(move core)
+    let finished = r.tasks[0].finished
+    assert joined == 0
+    assert finished
+    assert r.steps == 2
+}
+}
+
+fn spawn_later(move h: Handle<Parker>) -> u64 needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(10))
+    let id = h.spawn(Parker { parked_once: true, finished: false })
+    std.time.sleep(std.time.millis(10))
+    h.wake(0)
+    h.release()
+    id
+}
+
+test "spawn while the scheduler is running" { provide { std.tasks.PoolTasks, std.sys.Threads.Live, std.sys.Host } {
+    let tasks: Vec<Parker> = [Parker { parked_once: false, finished: false }]
+    let core = start_core(move tasks)
+    let h = Handle<Parker> { core: share_core(core) }
+    let spawned = std.sys.Thread.spawn(move h, spawn_later)
+    scope {
+        std.tasks.for_n_unordered(2, 2) { i =>
+            worker_loop(share_core(core), i)
+        }
+    }
+    let id = match spawned {
+        .Ok(t) => std.sys.Thread.join(move t),
+        .Err(e) => {
+            e.arg.release()
+            99
+        },
+    }
+    let r = finish_core(move core)
+    let n = r.tasks.len()
+    let a = r.tasks[0].finished
+    let b = if n > 1 { r.tasks[1].finished } else { false }
+    assert id == 1
+    assert n == 2
+    assert a && b
+}
+}
