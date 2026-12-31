@@ -154,3 +154,14 @@ pub layer LineLog: std.Log needs { std.Log, OsThread, std.sys.Stdio, std.sys.Clo
         std.Log.end_span(move open, status, with_thread_field(fields, tid))
     }
 }
+
+/// Default setup for green programs: the OS thread pool, the default thread-id source
+/// (`OsThread.Runtime`, no FFI), and `LineLog` over `std.Log.Null`.
+/// Provide it once in `main`: `provide { green.Console, MyStepLayer(...) } { green.run(...) }`.
+/// To use another sink, do not use this bundle; provide the pieces you want instead, e.g.
+/// `std.tasks.PoolTasks, std.Log.Null, log.File(...), green.WithThread`.
+pub layer Console = { std.tasks.PoolTasks, OsThread.Runtime, std.Log.Null, LineLog }
+
+/// Like `Console`, but log lines show the real Linux kernel thread id (`gettid`).
+/// Providing it requires `allow_ffi: true` on the `green` dependency of the root package.
+pub layer ConsoleLinux = { std.tasks.PoolTasks, LinuxTid, OsThread.Linux, std.Log.Null, LineLog }

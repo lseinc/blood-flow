@@ -2,11 +2,12 @@
 ///
 /// Each task owns its item: step 1 logs and yields back to the shared ready queue
 /// so tasks interleave and migrate across workers; step 2 computes value = item * 2,
-/// logs it, and finishes. Every log call happens directly on the worker thread
-/// running the step, and the task reaches its own state through the StatePort.
+/// logs it, and finishes. `green.Console` supplies the pool, thread-id source, and
+/// `LineLog` over `std.Log.Null`.
 ///
-/// Swap the sink at the `provide` boundary — e.g. replace `green.LineLog` with
-/// `log.File(...)` or `log.Stderr(...)` without touching task code.
+/// For real Linux kernel thread ids use `green.ConsoleLinux` (needs `allow_ffi: true`
+/// on the `green` dependency). To log elsewhere, provide your own sink instead of
+/// `green.Console`, e.g. `std.tasks.PoolTasks, std.Log.Null, log.File(...), green.WithThread`.
 namespace examples.hundred_items
 
 @derive(Copy)
@@ -37,14 +38,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     for i in 0..100 { tasks.push(Item { item: i, value: 0 }) }
     let port = green.StatePort.new<Item>(4)
 
-    let report = provide {
-        std.tasks.PoolTasks,
-        green.LinuxTid,
-        green.OsThread.Linux,
-        std.Log.Null,
-        green.LineLog,
-        ProcessItems(port),
-    } {
+    let report = provide { green.Console, ProcessItems(port) } {
         green.run_service<Item>(4, move tasks, port)
     }
 

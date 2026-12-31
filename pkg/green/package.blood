@@ -4,6 +4,6 @@ Package {
     name: "green"
     src: "."
     caps: []
-    test_caps: [.Scheduler, .Net, .Clock]
+    test_caps: [.Stdio, .Scheduler, .Net, .Clock]
     ffi: Ffi { symbols: ["gettid"] }
 }

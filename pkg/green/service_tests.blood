@@ -189,3 +189,22 @@ test "run_service with no tasks returns an empty report" {
     assert r.states.len() == 0
     StatePort.release<Tally>(move port)
 }
+
+test "green.Console bundle wires the pool, thread ids, and LineLog" {
+    let port = StatePort.new<Tally>(3)
+    let r = provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        Console,
+        Counting(port, 2),
+    } {
+        run_service<Tally>(3, tallies(9), port)
+    }
+    assert r.tasks == 9
+    assert r.steps == 18
+    assert r.states.len() == 9
+    let ok = true
+    for s in r.states { if s.count != 2 { ok = false } }
+    assert ok
+    StatePort.release<Tally>(move port)
+}

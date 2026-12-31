@@ -15,7 +15,7 @@ Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs
 workspace.blood                 members: pkg/**, examples
 pkg/green/
   package.blood                 package "green" (declares gettid FFI for OsThread.Linux)
-  context.blood                 Cx, OsThread (Linux/Runtime), LinuxTid, Cx.log_*, WithThread, LineLog
+  context.blood                 Cx, OsThread (Linux/Runtime), LinuxTid, Cx.log_*, WithThread, LineLog, Console, ConsoleLinux
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
   runtime_tests.blood
@@ -78,6 +78,39 @@ default `green.LineLog` format:
 ```
 
 A summary at the end shows total steps, migrations across workers, and per-worker step counts.
+
+### Minimal setup
+
+`main` provides one bundle plus the task layer:
+
+```blood
+let port = green.StatePort.new<Item>(4)
+let report = provide { green.Console, ProcessItems(port) } {
+    green.run_service<Item>(4, move tasks, port)
+}
+green.StatePort.release<Item>(move port)
+```
+
+- `green.Console` is a composite layer: `std.tasks.PoolTasks`, `OsThread.Runtime`,
+  `std.Log.Null`, and `LineLog`. It needs no FFI, so the `green` dependency does not need
+  `allow_ffi: true`. Log lines then show `std.perf.thread_id()` as the thread id.
+- `green.ConsoleLinux` is the same bundle with `LinuxTid` and `OsThread.Linux`, so lines show
+  the real Linux kernel thread id. Providing it requires `allow_ffi: true` on the `green`
+  dependency. Making `OsThread.Linux` the default would impose that on every user, because the
+  root would materialize a layer that needs `LinuxTid`: "the program root materializes
+  `green.OsThread.Linux`, whose `needs` ask for `green.LinuxTid`, which the package's `caps`
+  do not grant (`.Ffi`)".
+- The bundle cannot be installed by the library itself. A non-entry function may provide a layer
+  only if it already holds that service: "cannot provide layer `std.tasks.PoolTasks` in a
+  non-entry function without holding its service". So `main` provides the bundle.
+- The `StatePort` stays in `main` and is passed to the step layer. The port is generic over the
+  task state type. `Cx` is not generic, a generic service (`service S<T>`) is
+  `syntax_error: expected '{', found '<'`, and a generic service operation is
+  `not_built_yet: service`, so nothing non-generic can hand the port or the state to the layer.
+  The layer also borrows the port while it is provided, so the runtime cannot take and release it
+  inside the run ("cannot mutate or move `port` while a view of it is still live").
+- To override logging, provide the pieces instead of `Console`, as in the file example below.
+
 Thread ids appear only in the log lines, where they are read at the moment each line is written.
 
 ## Design
