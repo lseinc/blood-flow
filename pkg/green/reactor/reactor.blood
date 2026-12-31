@@ -1,0 +1,148 @@
+/// Readiness reactor: parks green tasks on fd readiness using `std.sys.Poll`
+/// (epoll on Linux, kqueue on macOS) and non-blocking descriptors.
+///
+/// A green task that gets `WouldBlock` from a non-blocking read/write registers itself with
+/// `Reactor.wait(fd, interest, task)` and returns `Step.Park { fd }`. `Reactor.poll_once` waits
+/// for readiness and returns the task ids to wake; the caller re-enqueues them with
+/// `GreenRuntime.wake`.
+///
+/// Descriptors are registered by raw fd number (`std.os.Fd` is linear, so the reactor borrows the
+/// number and never owns or closes the descriptor).
+namespace green.reactor
+
+/// One parked task waiting for readiness on a descriptor.
+@derive(Copy)
+pub struct Waiter {
+    pub fd: i32,
+    pub task: u64,
+    pub interest: std.sys.Interest,
+}
+
+pub struct Reactor {
+    priv poller: std.sys.Poller,
+    priv waiters: Vec<Waiter>,
+    priv registered: Vec<i32>,
+    pub polls: u64,
+}
+
+/// Opens a reactor with its own poller queue.
+pub fn Reactor.open() -> Reactor needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    Reactor { poller: p, waiters: [], registered: [], polls: 0 }
+}
+
+pub fn Reactor.waiter_count(r: Reactor) -> u64 { r.waiters.len() }
+
+fn interest_for(r: Reactor, fd: i32) -> std.sys.Interest {
+    let acc = std.sys.Interest.empty()
+    for w in r.waiters {
+        if w.fd == fd {
+            acc = acc.union(w.interest)
+        }
+    }
+    acc
+}
+
+fn is_registered(r: Reactor, fd: i32) -> bool {
+    for f in r.registered {
+        if f == fd { return true }
+    }
+    false
+}
+
+/// Parks `task` until `fd` is ready for `interest`. Re-registering the same task on the same fd
+/// replaces its interest.
+pub fn Reactor.wait(mut r: Reactor, fd: i32, interest: std.sys.Interest, task: u64) -> () needs { std.sys.Poll } fails { std.sys.IoError } {
+    let kept: Vec<Waiter> = []
+    for w in r.waiters {
+        if !(w.fd == fd && w.task == task) { kept.push(w) }
+    }
+    r.waiters = kept
+    r.waiters.push(Waiter { fd: fd, task: task, interest: interest })
+    let want = interest_for(r, fd)
+    if is_registered(r, fd) {
+        std.sys.Poll.modify(mut r.poller, fd, std.sys.Token { raw: fd.to_u64() }, want)?
+    } else {
+        std.sys.Poll.register(mut r.poller, fd, std.sys.Token { raw: fd.to_u64() }, want)?
+        r.registered.push(fd)
+    }
+}
+
+/// Waits once for readiness (at most `timeout_ns`, `.None` = forever) and returns the ids of
+/// tasks whose descriptors became ready. Woken waiters are removed.
+pub fn Reactor.poll_once(mut r: Reactor, timeout_ns: Option<u64>) -> Vec<u64> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut r.poller, mut events, timeout_ns)?
+    r.polls += 1
+    let woken: Vec<u64> = []
+    let kept: Vec<Waiter> = []
+    for w in r.waiters {
+        let ready = false
+        for e in events {
+            if e.token == (std.sys.Token { raw: w.fd.to_u64() }) {
+                if e.readable && w.interest.contains(.Readable) { ready = true }
+                if e.writable && w.interest.contains(.Writable) { ready = true }
+                if e.hangup || e.error { ready = true }
+            }
+        }
+        if ready { woken.push(w.task) } else { kept.push(w) }
+    }
+    r.waiters = kept
+    woken
+}
+
+/// Closes the poller.
+pub fn Reactor.close(mut r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.close(mut r.poller)?
+}
+
+/// Result of a reactive read.
+@derive(Copy)
+pub enum ReadOutcome {
+    /// Bytes were appended.
+    Read { n: u64 },
+    /// Peer closed.
+    Eof,
+    /// Nothing ready: the calling task was parked on the reactor and should return `Step.Park`.
+    Parked,
+}
+
+/// Non-blocking read that parks `task` on `WouldBlock`. `fd` must be non-blocking.
+pub fn read(mut r: Reactor, fd: std.os.Fd, mut into: std.bytes.Bytes, task: u64) -> ReadOutcome needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = try std.sys.Net.recv_upto(fd, mut into, 4096)
+    match got {
+        .Ok(0) => .Eof,
+        .Ok(n) => .Read { n: n },
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.WouldBlock {
+                Reactor.wait(mut r, fd.borrow().raw_fd(), std.sys.Interest.of(.Readable), task)?
+                .Parked
+            } else {
+                fail e.clone()
+            }
+        },
+    }
+}
+
+/// Result of a reactive write.
+@derive(Copy)
+pub enum WriteOutcome {
+    Wrote { n: u64 },
+    Parked,
+}
+
+/// Non-blocking write of `tx[from..]` that parks `task` on `WouldBlock`. `fd` must be non-blocking.
+pub fn write(mut r: Reactor, fd: std.os.Fd, tx: std.bytes.Bytes, from: u64, task: u64) -> WriteOutcome needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = try std.sys.Net.send_from(fd, tx, from)
+    match got {
+        .Ok(n) => .Wrote { n: n },
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.WouldBlock {
+                Reactor.wait(mut r, fd.borrow().raw_fd(), std.sys.Interest.of(.Writable), task)?
+                .Parked
+            } else {
+                fail e.clone()
+            }
+        },
+    }
+}

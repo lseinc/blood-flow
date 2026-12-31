@@ -1,0 +1,24 @@
+namespace green.reactor
+
+test "poller thread reports readiness wake-ups" { provide { std.sys.Host, std.sys.Threads.Live } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    let p = PollerThread.start()?
+    p.park(a.borrow().raw_fd(), 42, false)
+    std.time.sleep(std.time.millis(20))
+    let before = p.drain_wakes()
+    let sent = try std.sys.Net.send(b, [5u8])
+    let got = loop (tries: u64 = 0, acc: Vec<u64> = []) {
+        let w = p.drain_wakes()
+        for id in w { acc.push(id) }
+        if acc.len() > 0 || tries > 400 { break acc }
+        std.time.sleep(std.time.millis(5))
+        continue(tries + 1, acc)
+    }
+    let served = PollerThread.stop(move p)
+    let _ = sent?
+    assert before.len() == 0
+    assert got == [42]
+    assert served >= 1
+} }

@@ -1,0 +1,240 @@
+/// Cooperative green threads multiplexed onto a pool of OS threads.
+///
+/// A `GreenRuntime` owns a shared ready queue (`std.sync.Channel<u64>` of task ids) and a task
+/// table. `spawn` appends a task and enqueues its id. Pool threads dequeue ids and forward them
+/// to an execute queue; `drive` (called on the thread that owns the runtime) pops from the
+/// execute queue and runs one step of the task. A step that returns `.Yield` is re-enqueued.
+///
+/// Why `drive` runs task bodies on the owner thread: Blood function pointers (`fn(u64) -> Step`)
+/// are not `Portable`/`Shareable` (see `std/copy.blood`, `std.Storable`), so a stored task body
+/// cannot be moved into or borrowed by another OS thread. Pool threads therefore multiplex the
+/// *scheduling* (which task runs next), and the owner thread runs the bodies. Blood also has no
+/// stackful fibers in native code (`std.tasks.fiber_yield` is a no-op outside the VM), so a task
+/// is an explicit state machine: its continuation is the `state: u64` passed to its step.
+namespace green
+
+/// Sentinel task id: tells a pool thread to exit.
+pub const STOP: u64 = 18446744073709551615u64
+
+/// What one task step decided.
+@derive(std.Eq, std.Show, Copy)
+pub enum Step {
+    /// Task finished; it is not re-enqueued.
+    Done,
+    /// Task yields; its continuation (same step fn, returned state) is re-enqueued.
+    Yield,
+    /// Task parks until the reactor reports readiness on `fd` (see `green.reactor`).
+    Park { fd: i32 },
+}
+
+/// Result of one step: the decision plus the state for the next step.
+@derive(std.Eq, std.Show, Copy)
+pub struct StepResult {
+    pub outcome: Step,
+    pub state: u64,
+}
+
+/// A cooperative task: a capture-free step function and its continuation state.
+@derive(Copy)
+pub struct Task {
+    pub id: u64,
+    pub state: u64,
+    pub step: fn(u64) -> StepResult,
+    pub done: bool,
+    pub parked: bool,
+    pub steps: u64,
+}
+
+/// Counters describing what the scheduler did.
+@derive(std.Eq, std.Show, Copy)
+pub struct Stats {
+    pub spawned: u64,
+    pub steps: u64,
+    pub yields: u64,
+    pub parks: u64,
+    pub completed: u64,
+    pub dispatched_by_pool: u64,
+}
+
+pub linear struct GreenRuntime {
+    priv width: u64,
+    priv ready: std.sync.Shared<std.sync.Channel<u64>>,
+    priv exec: std.sync.Shared<std.sync.Channel<u64>>,
+    priv tasks: Vec<Task>,
+    priv workers: Vec<std.sys.Thread<u64>>,
+    priv started: bool,
+    priv stats: Stats,
+}
+
+/// Creates a runtime with a pool of `width` OS threads (at least 1). Threads start on
+/// `GreenRuntime.start`.
+pub fn GreenRuntime.new(width: u64) -> GreenRuntime {
+    let w = if width == 0 { 1 } else { width }
+    GreenRuntime {
+        width: w,
+        ready: std.sync.Shared.new(std.sync.Channel<u64>.unbounded()),
+        exec: std.sync.Shared.new(std.sync.Channel<u64>.unbounded()),
+        tasks: [],
+        workers: std.Vec.new_linear<std.sys.Thread<u64>>(),
+        started: false,
+        stats: Stats { spawned: 0, steps: 0, yields: 0, parks: 0, completed: 0, dispatched_by_pool: 0 },
+    }
+}
+
+pub fn GreenRuntime.width(rt: GreenRuntime) -> u64 { rt.width }
+
+pub fn GreenRuntime.stats(rt: GreenRuntime) -> Stats { rt.stats }
+
+pub fn GreenRuntime.task_count(rt: GreenRuntime) -> u64 { rt.tasks.len() }
+
+/// True when every spawned task has finished.
+pub fn GreenRuntime.all_done(rt: GreenRuntime) -> bool {
+    for t in rt.tasks {
+        if !t.done { return false }
+    }
+    true
+}
+
+/// Enqueues a new task starting in `state`. Returns its id.
+pub fn GreenRuntime.spawn(mut rt: GreenRuntime, step: fn(u64) -> StepResult, state: u64) -> u64 {
+    let id = rt.tasks.len()
+    rt.tasks.push(Task { id: id, state: state, step: step, done: false, parked: false, steps: 0 })
+    rt.stats.spawned += 1
+    enqueue(rt.ready, id)
+    id
+}
+
+/// Re-enqueues a parked or yielded task (used by the reactor when an fd is ready).
+pub fn GreenRuntime.wake(mut rt: GreenRuntime, id: u64) {
+    if id >= rt.tasks.len() { return }
+    if rt.tasks[id].done { return }
+    rt.tasks[id].parked = false
+    enqueue(rt.ready, id)
+}
+
+priv fn enqueue(ch: std.sync.Shared<std.sync.Channel<u64>>, id: u64) {
+    std.sync.Shared.with(ch, { c => let _ = c.try_send(id) })
+}
+
+pub struct WorkerArg {
+    pub ready: std.sync.Shared<std.sync.Channel<u64>>,
+    pub exec: std.sync.Shared<std.sync.Channel<u64>>,
+}
+
+/// Pool thread body: moves task ids from the ready queue to the execute queue until STOP.
+priv fn worker_loop(move a: WorkerArg) -> u64 {
+    let moved = loop (n: u64 = 0) {
+        let got = std.sync.Shared.with(a.ready, { c => match try c.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
+        match got {
+            .Some(id) => {
+                if id == STOP {
+                    break n
+                }
+                std.sync.Shared.with(a.exec, { c => let _ = c.try_send(id) })
+                continue(n + 1)
+            },
+            .None => break n,
+        }
+    }
+    std.sync.Shared.release_with(move a.ready, { move ch => std.sync.Channel.release(move ch) })
+    std.sync.Shared.release_with(move a.exec, { move ch => std.sync.Channel.release(move ch) })
+    moved
+}
+
+/// Starts the pool threads. Needs `std.sys.Threads`.
+pub fn GreenRuntime.start(mut rt: GreenRuntime) needs { std.sys.Threads } {
+    if rt.started { return }
+    for _ in 0..rt.width {
+        let arg = WorkerArg { ready: std.sync.Shared.share(rt.ready), exec: std.sync.Shared.share(rt.exec) }
+        match std.sys.Thread.spawn(move arg, worker_loop) {
+            .Ok(t) => rt.workers.push_linear(move t),
+            .Err(e) => {
+                std.sync.Shared.release_with(move e.arg.ready, { move ch => std.sync.Channel.release(move ch) })
+                std.sync.Shared.release_with(move e.arg.exec, { move ch => std.sync.Channel.release(move ch) })
+            },
+        }
+    }
+    rt.started = true
+}
+
+/// Runs one runnable task step, if any is queued. Returns false when nothing was runnable.
+pub fn GreenRuntime.run_one(mut rt: GreenRuntime) -> bool {
+    let next = if rt.started {
+        std.sync.Shared.with(rt.exec, { c => c.try_recv() })
+    } else {
+        std.sync.Shared.with(rt.ready, { c => c.try_recv() })
+    }
+    let id = match next {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if id == STOP { return false }
+    if rt.started { rt.stats.dispatched_by_pool += 1 }
+    run_task(mut rt, id)
+    true
+}
+
+priv fn run_task(mut rt: GreenRuntime, id: u64) {
+    if id >= rt.tasks.len() { return }
+    if rt.tasks[id].done || rt.tasks[id].parked { return }
+    let f = rt.tasks[id].step
+    let res = f(rt.tasks[id].state)
+    rt.stats.steps += 1
+    match res.outcome {
+        .Done => {
+            rt.tasks[id].state = res.state
+            rt.tasks[id].done = true
+            rt.tasks[id].steps += 1
+            rt.stats.completed += 1
+        },
+        .Yield => {
+            rt.tasks[id].state = res.state
+            rt.tasks[id].steps += 1
+            rt.stats.yields += 1
+            enqueue(rt.ready, id)
+        },
+        .Park { fd: _ } => {
+            rt.tasks[id].state = res.state
+            rt.tasks[id].parked = true
+            rt.tasks[id].steps += 1
+            rt.stats.parks += 1
+        },
+    }
+}
+
+/// Drives runnable tasks until none are runnable (all done or parked). When the pool is
+/// started, waits briefly for pool threads to forward ids before deciding the queue is empty.
+/// Returns the number of steps executed.
+pub fn GreenRuntime.drive(mut rt: GreenRuntime) -> u64 needs { std.sys.Clock } {
+    let steps = loop (n: u64 = 0, idle: u64 = 0) {
+        if run_one(mut rt) {
+            continue(n + 1, 0)
+        }
+        if rt.started && idle < 50 && !all_settled(rt) {
+            std.time.sleep(std.time.millis(1))
+            continue(n, idle + 1)
+        }
+        break n
+    }
+    steps
+}
+
+priv fn all_settled(rt: GreenRuntime) -> bool {
+    for t in rt.tasks {
+        if !t.done && !t.parked { return false }
+    }
+    true
+}
+
+/// Stops pool threads and releases channels. Consumes the runtime.
+pub fn GreenRuntime.shutdown(move rt: GreenRuntime) {
+    let GreenRuntime { ready, exec, workers, started, width, .. } = move rt
+    if started {
+        for _ in 0..width {
+            enqueue(ready, STOP)
+        }
+    }
+    std.Vec.drain_with(move workers, { move t => let _ = std.sys.Thread.join(move t) })
+    std.sync.Shared.release_with(move ready, { move ch => std.sync.Channel.release(move ch) })
+    std.sync.Shared.release_with(move exec, { move ch => std.sync.Channel.release(move ch) })
+}

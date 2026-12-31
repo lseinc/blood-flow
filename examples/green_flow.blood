@@ -1,0 +1,39 @@
+/// Example: green threads, the reactor, and a Flow pipeline.
+namespace examples.green_flow
+
+fn countdown(state: u64) -> green.StepResult {
+    if state <= 1 {
+        green.StepResult { outcome: .Done, state: 0 }
+    } else {
+        green.StepResult { outcome: .Yield, state: state - 1 }
+    }
+}
+
+fn even(x: u64) -> bool { x % 2 == 0 }
+fn square(move x: u64) -> u64 { x * x }
+
+fn numbers(move e: flow.Emitter<u64>) -> flow.Emitter<u64> {
+    for i in 1..=6 { e.emit(i) }
+    e
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Threads } {
+    let out = ""
+    let rt = green.GreenRuntime.new(2)
+    rt.start()
+    let _ = rt.spawn(countdown, 3)
+    let _ = rt.spawn(countdown, 2)
+    let steps = rt.drive()
+    out.push("green steps: $steps\n")
+    green.GreenRuntime.shutdown(move rt)
+
+    let squares = flow.flow<u64>(numbers).filter_fn(even).map_fn(square)
+    let list = squares.to_list()
+    out.push("even squares: ${std.text.show(list)}\n")
+    let offset = 1000
+    let labels = squares.map { x => x + offset }
+    let n = labels.collect { move x => out.push("got $x\n") }
+    out.push("collected $n\n")
+    match try std.sys.Stdio.write_out(out) { .Ok(()) => (), .Err(_) => return 1 }
+    0
+}

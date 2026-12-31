@@ -1,0 +1,55 @@
+namespace green
+
+/// Counts down: yields while state > 1, then finishes. Records visits in order via state.
+fn countdown(state: u64) -> StepResult {
+    if state <= 1 {
+        StepResult { outcome: .Done, state: 0 }
+    } else {
+        StepResult { outcome: .Yield, state: state - 1 }
+    }
+}
+
+fn once(state: u64) -> StepResult {
+    StepResult { outcome: .Done, state: state }
+}
+
+test "spawn and drive runs tasks to completion on the owner thread" { provide { std.sys.Host } {
+    let rt = GreenRuntime.new(1)
+    let a = rt.spawn(countdown, 3)
+    let b = rt.spawn(once, 7)
+    let steps = rt.drive()
+    assert a == 0 && b == 1
+    assert steps == 4
+    let s = rt.stats()
+    assert s.spawned == 2 && s.yields == 2 && s.completed == 2
+    assert rt.all_done()
+    GreenRuntime.shutdown(move rt)
+} }
+
+test "pool threads forward ready tasks to the execute queue" { provide { std.sys.Host, std.sys.Threads.Live } {
+    let rt = GreenRuntime.new(3)
+    rt.start()
+    assert rt.width() == 3
+    for i in 0..5 {
+        let _ = rt.spawn(countdown, i + 1)
+    }
+    let steps = rt.drive()
+    assert steps == 15
+    let s = rt.stats()
+    assert s.completed == 5
+    assert s.dispatched_by_pool == 15
+    assert rt.all_done()
+    GreenRuntime.shutdown(move rt)
+} }
+
+test "parked tasks wait for wake" { provide { std.sys.Host } {
+    let rt = GreenRuntime.new(1)
+    let id = rt.spawn({ state => if state == 0 { StepResult { outcome: .Park { fd: 3 }, state: 1 } } else { StepResult { outcome: .Done, state: state } } }, 0)
+    let _ = rt.drive()
+    assert !rt.all_done()
+    assert rt.stats().parks == 1
+    rt.wake(id)
+    let _ = rt.drive()
+    assert rt.all_done()
+    GreenRuntime.shutdown(move rt)
+} }

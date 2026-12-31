@@ -1,0 +1,4 @@
+/// blood-flow workspace: green threads, reactive I/O, and Flow-style streams.
+Workspace {
+    members: ["pkg/**", "examples"]
+}

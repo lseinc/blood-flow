@@ -1,0 +1,8 @@
+/// `green`: cooperative green threads multiplexed over a pool of OS threads, plus a
+/// readiness reactor (`green.reactor`) for non-blocking I/O.
+Package {
+    name: "green"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler, .Net, .Clock]
+}
