@@ -1,6 +1,8 @@
 # blood-flow
+This is a first attempt to add flows to the Blood Language.
+This includes green threads over non-blocking I/O so we can do things similar to a language I love, Kotlin.
 
-attempt to add flows to Blood Language
+Any constructive comments appreciated.
 
 First pass: cooperative green threads (`pkg/green`), a readiness reactor for non-blocking I/O
 (`pkg/green/reactor`), and cold Flow-style streams (`pkg/flow`) inspired by Kotlin Flow.
@@ -137,3 +139,6 @@ be called on the thread that owns the runtime.
    design where producers are enum-dispatched library code.
 3. `SharedFlow` / `StateFlow` on `Shared<Mutex<...>>` plus channels.
 4. Error channels (`catch`, `onCompletion`) using `fails` on collectors.
+
+---
+Copyright 2026, Lucas Software Engineering, Inc.

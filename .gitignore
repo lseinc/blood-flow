@@ -30,3 +30,12 @@ replay_pid*
 /examples/green_flow
 *.bc
 .blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+.DS_Store
