@@ -45,7 +45,7 @@ fn release_counters(move ts: Vec<Counter>) {
     std.Vec.drain_with(move ts, { move c => std.sync.Shared.release_mutex(move c.trace) })
 }
 
-test "many tasks multiplexed on a pool of workers, interleaved by Yield" { provide { std.tasks.PoolTasks } {
+test "many tasks multiplexed on a pool of workers, interleaved by Yield" { provide { std.tasks.PoolTasks, OsThread.Runtime } {
     let trace = std.sync.Shared.new_mutex(Trace { log: [], threads: [] })
     let r = run_green(3, counters(12, 20, std.sync.Shared.share(trace)))
     let total = 0
@@ -66,7 +66,7 @@ test "many tasks multiplexed on a pool of workers, interleaved by Yield" { provi
     assert switches > 0
 } }
 
-test "tasks run on more than one worker thread" { provide { std.tasks.PoolTasks } {
+test "tasks run on more than one worker thread" { provide { std.tasks.PoolTasks, OsThread.Runtime } {
     // Retry a few times: scheduling is nondeterministic, but with 8 busy tasks on 4 workers
     // more than one worker should be used.
     let best: u64 = 0
@@ -106,7 +106,7 @@ fn wake_later(move h: Handle<Parker>) -> u64 needs { std.sys.Clock } {
     0
 }
 
-test "parked task resumes after wake from another thread" { provide { std.tasks.PoolTasks, std.sys.Threads.Live, std.sys.Host } {
+test "parked task resumes after wake from another thread" { provide { std.tasks.PoolTasks, OsThread.Runtime, std.sys.Threads.Live, std.sys.Host } {
     let tasks: Vec<Parker> = [Parker { parked_once: false, finished: false }]
     let core = start_core(move tasks)
     let h = Handle<Parker> { core: share_core(core) }
@@ -140,7 +140,7 @@ fn spawn_later(move h: Handle<Parker>) -> u64 needs { std.sys.Clock } {
     id
 }
 
-test "spawn while the scheduler is running" { provide { std.tasks.PoolTasks, std.sys.Threads.Live, std.sys.Host } {
+test "spawn while the scheduler is running" { provide { std.tasks.PoolTasks, OsThread.Runtime, std.sys.Threads.Live, std.sys.Host } {
     let tasks: Vec<Parker> = [Parker { parked_once: false, finished: false }]
     let core = start_core(move tasks)
     let h = Handle<Parker> { core: share_core(core) }

@@ -331,7 +331,7 @@ fn share_link<T>(link: Link<T>) -> Link<T> {
 }
 
 /// Runs the flow: producer and collector are green tasks connected by a bounded channel.
-pub fn Flow.collect<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable, C: Collector<T> + std.Storable + ?Discard>(move f: Flow<T, S>, move c: C) -> Collected<C> needs { std.tasks.Tasks } {
+pub fn Flow.collect<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable, C: Collector<T> + std.Storable + ?Discard>(move f: Flow<T, S>, move c: C) -> Collected<C> needs { std.tasks.Tasks, green.OsThread } {
     let link = Link<T> {
         ch: std.sync.Shared.new_mutex(std.sync.Channel<T>.new(f.capacity)),
         full_waits: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
@@ -426,7 +426,7 @@ pub fn ListCollector.items<T: std.Portable + ?Discard>(move s: ListCollector<T>)
 }
 
 /// Collects every value into a list.
-pub fn Flow.to_list<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable>(move f: Flow<T, S>) -> Vec<T> needs { std.tasks.Tasks } {
+pub fn Flow.to_list<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable>(move f: Flow<T, S>) -> Vec<T> needs { std.tasks.Tasks, green.OsThread } {
     let r = f.collect(ListCollector<T> { items: std.sync.Channel<T>.unbounded() })
     ListCollector.items(move r.collector)
 }
@@ -444,7 +444,7 @@ impl<A: std.Storable, T, F: Folder<A, T> + std.Storable> Collector<T> for FoldCo
 }
 
 /// Folds values from the left into `init`.
-pub fn Flow.fold<T: std.Portable + std.Storable + std.Clone, A: std.Storable, S: Source<T> + std.Storable, F: Folder<A, T> + std.Storable>(move f: Flow<T, S>, move init: A, move folder: F) -> A needs { std.tasks.Tasks } {
+pub fn Flow.fold<T: std.Portable + std.Storable + std.Clone, A: std.Storable, S: Source<T> + std.Storable, F: Folder<A, T> + std.Storable>(move f: Flow<T, S>, move init: A, move folder: F) -> A needs { std.tasks.Tasks, green.OsThread } {
     let r = f.collect(FoldCollector<A, T, F> { acc: move init, f: move folder, elem: .None })
     r.collector.acc
 }

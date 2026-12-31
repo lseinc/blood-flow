@@ -1,0 +1,112 @@
+namespace green
+
+/// Test log sink that records every logged event's structured Cx fields.
+@derive(Copy)
+pub struct CapturedEvent {
+    pub worker: u64,
+    pub os_thread: u64,
+    pub runtime_thread: u64,
+    pub task: u64,
+    pub step: u64,
+}
+
+layer CaptureLog(events: std.sync.Shared<std.sync.Mutex<Vec<CapturedEvent>>>): std.Log needs { std.Log } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        let _ = level
+        let _ = target
+        true
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let worker: u64 = 0
+        let os_thread: u64 = 0
+        let runtime_thread: u64 = 0
+        let task: u64 = 0
+        let step: u64 = 0
+        for f in fields {
+            match f {
+                .Uint(key, value) => {
+                    if key == "worker" { worker = value }
+                    else if key == "os_thread" { os_thread = value }
+                    else if key == "runtime_thread" { runtime_thread = value }
+                    else if key == "task" { task = value }
+                    else if key == "step" { step = value }
+                },
+                _ => (),
+            }
+        }
+        std.sync.Shared.with_mutex(events, { mut v =>
+            v.push(CapturedEvent {
+                worker: worker,
+                os_thread: os_thread,
+                runtime_thread: runtime_thread,
+                task: task,
+                step: step,
+            })
+        })
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        std.Log.begin_span(level, target, parent, name, fields)
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        std.Log.end_span(move open, status, fields)
+    }
+}
+
+layer MultiStepLogger(steps_per_task: u64): TaskStep needs { std.Log } {
+    fn step(cx: Cx) -> Step {
+        cx.log_info("task ${cx.id} step ${cx.step}")
+        if cx.step >= steps_per_task { Step.Done } else { Step.Yield }
+    }
+}
+
+test "run_service logs immediately from workers with cx fields" {
+    let events = std.sync.Shared.new_mutex(Vec<CapturedEvent>.new())
+    let r = provide {
+        std.tasks.PoolTasks,
+        OsThread.Runtime,
+        std.Log.Null,
+        CaptureLog(events),
+        MultiStepLogger(3),
+    } {
+        run_service(4, 16)
+    }
+    assert r.tasks == 16
+    assert r.steps == 48
+    assert r.worker_stats.len() == 4
+
+    let sum_steps: u64 = 0
+    for w in r.worker_stats {
+        assert w.worker < 4
+        sum_steps += w.steps
+    }
+    assert sum_steps == 48
+
+    let logged = std.sync.Shared.with_mutex(events, { mut v => v.len() })
+    assert logged == 48
+    let all_valid = std.sync.Shared.with_mutex(events, { mut v =>
+        let ok = true
+        for e in v {
+            if e.worker >= 4 || e.task >= 16 || e.step == 0 || e.step > 3 {
+                ok = false
+            }
+        }
+        ok
+    })
+    assert all_valid
+    std.sync.Shared.release_mutex(move events)
+}
+
+test "run_service with std.Log.Null" {
+    let r = provide {
+        std.tasks.PoolTasks,
+        OsThread.Runtime,
+        std.Log.Null,
+        MultiStepLogger(2),
+    } {
+        run_service(2, 6)
+    }
+    assert r.tasks == 6
+    assert r.steps == 12
+    assert r.worker_stats.len() == 2
+}

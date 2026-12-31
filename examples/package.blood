@@ -4,6 +4,5 @@ Package {
     entry: "examples.green_flow.main"
     caps: [.Stdio, .Scheduler, .Net, .Clock]
     test_caps: [.Stdio, .Scheduler, .Net, .Clock]
-    ffi: Ffi { symbols: ["gettid"] }
-    deps: [Dep { name: "green" }, Dep { name: "flow" }]
+    deps: [Dep { name: "green", allow_ffi: true }, Dep { name: "flow" }]
 }
