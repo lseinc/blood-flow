@@ -1,0 +1,45 @@
+namespace green.reactor
+
+test "read parks on WouldBlock and wakes when the peer writes" { provide { std.sys.Host } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    let r = Reactor.open()?
+    let buf = std.bytes.Bytes.new()
+    let first = read(mut r, a, mut buf, 7)?
+    assert first is .Parked
+    assert r.waiter_count() == 1
+    let none = r.poll_once(.Some(0u64))?
+    assert none.len() == 0
+    std.sys.Net.send(b, [1u8, 2, 3])?
+    let woken = r.poll_once(.Some(1000000000u64))?
+    assert woken == [7]
+    assert r.waiter_count() == 0
+    let second = read(mut r, a, mut buf, 7)?
+    assert second is .Read { n: 3 }
+    assert buf.len() == 3
+    r.close()?
+} }
+
+test "write on a fresh non-blocking pair succeeds" { provide { std.sys.Host } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    let r = Reactor.open()?
+    let tx = std.bytes.Bytes.new()
+    tx.push_byte(9)
+    let w = write(mut r, b, tx, 0, 1)?
+    assert w is .Wrote { n: 1 }
+    r.close()?
+} }
+
+test "eof is reported when the peer closes" { provide { std.sys.Host } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move a)
+    std.sys.Net.close(move b)?
+    let r = Reactor.open()?
+    let buf = std.bytes.Bytes.new()
+    let got = read(mut r, a, mut buf, 1)?
+    assert got is .Eof
+    r.close()?
+} }

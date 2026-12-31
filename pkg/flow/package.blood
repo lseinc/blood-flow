@@ -1,0 +1,8 @@
+/// `flow`: cold Flow-style streams (Kotlin Flow inspired) built on `green`.
+Package {
+    name: "flow"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler, .Net, .Clock]
+    deps: [Dep { name: "green" }]
+}

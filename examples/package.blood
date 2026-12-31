@@ -1,0 +1,8 @@
+/// Runnable examples for blood-flow.
+Package {
+    name: "examples"
+    entry: "examples.green_flow.main"
+    caps: [.Stdio, .Scheduler, .Net, .Clock]
+    test_caps: [.Stdio, .Scheduler, .Net, .Clock]
+    deps: [Dep { name: "green" }, Dep { name: "flow" }]
+}

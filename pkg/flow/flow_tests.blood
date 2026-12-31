@@ -1,0 +1,64 @@
+namespace flow
+
+fn double(move x: u64) -> u64 { x * 2 }
+fn even(x: u64) -> bool { x % 2 == 0 }
+
+fn one_to_five(move e: Emitter<u64>) -> Emitter<u64> {
+    for i in 1..=5 {
+        e.emit(i)
+    }
+    e
+}
+
+test "flow_of with lazy fn stages" {
+    let f = flow_of<u64>([1, 2, 3, 4, 5, 6]).filter_fn(even).map_fn(double).take(2)
+    assert f.to_list() == [4, 8]
+    // cold: collecting twice gives the same values
+    assert f.to_list() == [4, 8]
+}
+
+test "flow builder producer reruns on each collection" {
+    let f = flow<u64>(one_to_five).drop(2)
+    assert f.to_list() == [3, 4, 5]
+    assert f.count() == 3
+}
+
+test "eager operators accept capturing closures and change type" {
+    let k = 100
+    let f = flow_of<u64>([1, 2, 3]).map { x => x + k }
+    let g = f.map { x => "$x" }
+    assert g.to_list() == ["101", "102", "103"]
+    let big = flow_of<u64>([1, 2, 3, 4]).filter { x => x > 2 }
+    assert big.to_list() == [3, 4]
+}
+
+test "flat_map concatenates inner flows" {
+    let f = flow_of<u64>([1, 2, 3]).flat_map { x => flow_of<u64>([x, x * 10]) }
+    assert f.to_list() == [1, 10, 2, 20, 3, 30]
+}
+
+test "collect delivers through a bounded channel" { provide { std.sys.Host } {
+    let seen: Vec<u64> = []
+    let n = flow_of<u64>([1, 2, 3, 4, 5]).buffer(2).collect { move x => seen.push(x) }
+    assert n == 5
+    assert seen == [1, 2, 3, 4, 5]
+} }
+
+test "fold and on_each" {
+    let sum = flow_of<u64>([1, 2, 3]).fold(0, { move acc, move x => acc + x })
+    assert sum == 6
+    let total = 0
+    let _ = flow_of<u64>([4, 5]).on_each { x => total += x }
+    assert total == 9
+}
+
+test "reduce and channel_flow" { provide { std.sys.Host } {
+    let m = flow_of<u64>([3, 9, 4]).reduce { move a, move x => if x > a { x } else { a } }
+    assert m == .Some(9)
+    let none = empty<u64>().reduce { move a, move x => a + x }
+    assert none is .None
+    let f = channel_flow<u64>(2, { mut s => s.send(1); s.send(2); s.send(3) })
+    let seen: Vec<u64> = []
+    let n = f.collect { move x => seen.push(x) }
+    assert n == 3 && seen == [1, 2, 3]
+} }
