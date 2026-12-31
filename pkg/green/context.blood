@@ -6,9 +6,9 @@ pub shareable extern service LinuxTid {
     @target(os = "linux") fn gettid() -> i32 = "gettid";
 }
 
-/// Thread-identity service used by worker threads once at startup to populate `Cx.os_thread`.
-/// Defaults to `OsThread.Runtime` (`std.perf.thread_id()`); provide `LinuxTid` and `OsThread.Linux`
-/// at `main` to populate real Linux kernel thread ids (`gettid`).
+/// Thread-identity service read by log layers at the moment a log entry is created. Thread ids are
+/// never stored in `Cx` or in the runtime. Defaults to `OsThread.Runtime` (`std.perf.thread_id()`);
+/// provide `LinuxTid` and `OsThread.Linux` at `main` to read real Linux kernel thread ids (`gettid`).
 pub shareable service OsThread default OsThread.Runtime {
     fn current() -> u64;
 }
@@ -32,20 +32,15 @@ pub struct Cx {
     pub id: u64,
     /// Pool worker index running this step (`0..pool_size`).
     pub worker: u64,
-    /// Real OS thread id of this worker (from `OsThread.current()`, captured once at worker start).
-    pub os_thread: u64,
-    /// Runtime thread identity (`std.perf.thread_id()`, captured once at worker start).
-    pub runtime_thread: u64,
     /// 1-based step number for this task.
     pub step: u64,
 }
 
-/// Emits a structured `std.Log` event carrying `cx`'s `task`, `worker`, `os_thread`, and `step` fields.
+/// Emits a structured `std.Log` event carrying `cx`'s `task`, `worker`, and `step` fields.
 pub fn Cx.log(cx: Cx, level: std.log.Level, target: str, msg: str) needs { std.Log } {
     std.Log.log(level, target, msg, [
         .Uint("task", cx.id),
         .Uint("worker", cx.worker),
-        .Uint("os_thread", cx.os_thread),
         .Uint("step", cx.step),
     ])
 }
@@ -55,7 +50,6 @@ pub fn Cx.log_info(cx: Cx, msg: str) needs { std.Log } {
     std.Log.info(msg, [
         .Uint("task", cx.id),
         .Uint("worker", cx.worker),
-        .Uint("os_thread", cx.os_thread),
         .Uint("step", cx.step),
     ])
 }
@@ -65,7 +59,6 @@ pub fn Cx.log_debug(cx: Cx, msg: str) needs { std.Log } {
     std.Log.debug(msg, [
         .Uint("task", cx.id),
         .Uint("worker", cx.worker),
-        .Uint("os_thread", cx.os_thread),
         .Uint("step", cx.step),
     ])
 }
@@ -75,19 +68,61 @@ pub fn Cx.log_with(cx: Cx, level: std.log.Level, target: str, msg: str, extra: [
     let fields: Vec<std.log.Field> = [
         .Uint("task", cx.id),
         .Uint("worker", cx.worker),
-        .Uint("os_thread", cx.os_thread),
         .Uint("step", cx.step),
     ]
     for f in extra { fields.push(f) }
     std.Log.log(level, target, msg, fields)
 }
 
+/// Copies `fields` and appends `.Uint("os_thread", tid)` unless the event already has that field.
+priv fn with_thread_field(fields: [std.log.Field], tid: u64) -> Vec<std.log.Field> {
+    let out: Vec<std.log.Field> = []
+    let has = false
+    for f in fields {
+        match f {
+            .Uint(key, _) => if key == "os_thread" { has = true },
+            _ => (),
+        }
+        out.push(f)
+    }
+    if !has { out.push(.Uint("os_thread", tid)) }
+    out
+}
+
+/// `std.Log` layer that adds `.Uint("os_thread", OsThread.current())` to every event and span at
+/// the moment it is emitted, on the thread that emitted it, then forwards it downstream.
+///
+/// Stack it directly above a sink so the sink records the thread id, e.g.
+/// `provide { std.Log.Null, log.File(...), green.WithThread, green.LinuxTid, green.OsThread.Linux }`.
+/// Nothing stores the thread id: it is read on each `emit` / `begin_span` / `end_span`.
+pub layer WithThread: std.Log needs { std.Log, OsThread } {
+    @inline
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let tid = OsThread.current()
+        std.Log.emit(level, target, ctx, msg, with_thread_field(fields, tid))
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let tid = OsThread.current()
+        std.Log.begin_span(level, target, parent, name, with_thread_field(fields, tid))
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let tid = OsThread.current()
+        std.Log.end_span(move open, status, with_thread_field(fields, tid))
+    }
+}
+
 /// `std.Log` layer that writes each event immediately from the calling thread in the format:
 /// `date-time | worker N | thread TID | message`
 ///
+/// The thread id is read here, when the entry is formatted, with `OsThread.current()`; the worker
+/// index comes from the event's `worker` field. The event is forwarded downstream with the
+/// `os_thread` field added, so a sink stacked below also records it.
 /// Wraps `needs { std.Log }` so it can be stacked with other sinks such as `log.File(...)`,
 /// `log.Stderr(...)`, `log.Ring(...)`, or `log.Filter(...)` in a `provide` block.
-pub layer LineLog: std.Log needs { std.Log, std.sys.Stdio, std.sys.Clock } {
+pub layer LineLog: std.Log needs { std.Log, OsThread, std.sys.Stdio, std.sys.Clock } {
     @inline
     fn enabled(level: std.log.Level, target: str) -> bool {
         let _ = level
@@ -96,29 +131,26 @@ pub layer LineLog: std.Log needs { std.Log, std.sys.Stdio, std.sys.Clock } {
     }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+        let os_tid = OsThread.current()
         let worker: u64 = 0
         let has_worker = false
-        let os_tid: u64 = 0
-        let has_tid = false
         for f in fields {
             match f {
-                .Uint(key, value) => {
-                    if key == "worker" { worker = value; has_worker = true }
-                    else if key == "os_thread" { os_tid = value; has_tid = true }
-                },
+                .Uint(key, value) => if key == "worker" { worker = value; has_worker = true },
                 _ => (),
             }
         }
         let w_str = if has_worker { "worker ${worker}" } else { "worker -" }
-        let t_str = if has_tid { "thread ${os_tid}" } else { "thread -" }
-        let line = "${ts} | ${w_str} | ${t_str} | ${msg}\n"
+        let line = "${ts} | ${w_str} | thread ${os_tid} | ${msg}\n"
         match try std.sys.Stdio.write_out(line) { .Ok(()) => (), .Err(_) => () }
-        std.Log.emit(level, target, ctx, msg, fields)
+        std.Log.emit(level, target, ctx, msg, with_thread_field(fields, os_tid))
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        std.Log.begin_span(level, target, parent, name, fields)
+        let tid = OsThread.current()
+        std.Log.begin_span(level, target, parent, name, with_thread_field(fields, tid))
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        std.Log.end_span(move open, status, fields)
+        let tid = OsThread.current()
+        std.Log.end_span(move open, status, with_thread_field(fields, tid))
     }
 }

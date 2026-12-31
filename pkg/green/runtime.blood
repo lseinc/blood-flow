@@ -261,7 +261,7 @@ priv fn note_worker<T: ?Discard + std.Storable>(core: Core<T>, worker: u64) {
     })
 }
 
-priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Core<T>, id: u64, worker: u64, os_thread: u64, runtime_thread: u64) {
+priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Core<T>, id: u64, worker: u64) {
     let found = slot_at(core, id)
     match move found {
         .None => (),
@@ -270,7 +270,7 @@ priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Cor
             let (skip, step_num) = ctl_next_step(w, id)
             if !skip {
                 note_worker(core, worker)
-                let cx = Cx { id: id, worker: worker, os_thread: os_thread, runtime_thread: runtime_thread, step: step_num }
+                let cx = Cx { id: id, worker: worker, step: step_num }
                 let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(cx) } })
                 let _ = std.sync.Shared.with(core.steps, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
                 std.sync.Shared.with_mutex(core.order, { mut o => o.push(id) })
@@ -297,14 +297,12 @@ priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Cor
 }
 
 /// Worker loop: take ids from the ready queue until it closes.
-pub fn worker_loop<T: GreenTask + std.Portable + ?Discard + std.Storable>(move core: Core<T>, worker: u64) needs { OsThread } {
-    let os_tid = OsThread.current()
-    let rt_tid = std.perf.thread_id()
+pub fn worker_loop<T: GreenTask + std.Portable + ?Discard + std.Storable>(move core: Core<T>, worker: u64) {
     loop {
         let got = std.sync.Shared.with(core.ready, { ch => match try ch.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
         match got {
             .None => break,
-            .Some(id) => run_one(core, id, worker, os_tid, rt_tid),
+            .Some(id) => run_one(core, id, worker),
         }
     }
     release_core(move core)
@@ -431,7 +429,7 @@ pub fn finish_core<T: ?Discard + std.Storable>(move core: Core<T>) -> Report<T> 
 
 /// Runs `initial` tasks on `pool_size` worker threads until every task is done. Parked tasks must be
 /// woken by the reactor or a `Handle`.
-pub fn run_green<T: GreenTask + std.Portable + ?Discard + std.Storable>(pool_size: u64, move initial: Vec<T>) -> Report<T> needs { std.tasks.Tasks, OsThread } {
+pub fn run_green<T: GreenTask + std.Portable + ?Discard + std.Storable>(pool_size: u64, move initial: Vec<T>) -> Report<T> needs { std.tasks.Tasks } {
     let w = if pool_size == 0 { 1 } else { pool_size }
     let core = start_core(move initial)
     scope {

@@ -5,7 +5,6 @@ namespace green
 pub struct CapturedEvent {
     pub worker: u64,
     pub os_thread: u64,
-    pub runtime_thread: u64,
     pub task: u64,
     pub step: u64,
 }
@@ -19,7 +18,6 @@ layer CaptureLog(events: std.sync.Shared<std.sync.Mutex<Vec<CapturedEvent>>>): s
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let worker: u64 = 0
         let os_thread: u64 = 0
-        let runtime_thread: u64 = 0
         let task: u64 = 0
         let step: u64 = 0
         for f in fields {
@@ -27,7 +25,6 @@ layer CaptureLog(events: std.sync.Shared<std.sync.Mutex<Vec<CapturedEvent>>>): s
                 .Uint(key, value) => {
                     if key == "worker" { worker = value }
                     else if key == "os_thread" { os_thread = value }
-                    else if key == "runtime_thread" { runtime_thread = value }
                     else if key == "task" { task = value }
                     else if key == "step" { step = value }
                 },
@@ -38,7 +35,6 @@ layer CaptureLog(events: std.sync.Shared<std.sync.Mutex<Vec<CapturedEvent>>>): s
             v.push(CapturedEvent {
                 worker: worker,
                 os_thread: os_thread,
-                runtime_thread: runtime_thread,
                 task: task,
                 step: step,
             })
@@ -64,7 +60,7 @@ pub struct Tally {
 /// Adds 1 to its own `count` on every step and finishes after `steps_per_task` steps.
 layer Counting(port: StatePort<Tally>, steps_per_task: u64): TaskStep needs { std.Log } {
     fn step(cx: Cx) -> Step {
-        StatePort.with<Tally, Step>(port, { mut s =>
+        StatePort.with<Tally, Step>(port, cx, { mut s =>
             s.count += 1
             s.seen_steps = cx.step
             cx.log_info("task ${cx.id} count ${s.count}")
@@ -84,9 +80,10 @@ test "run_service logs immediately from workers with cx fields" {
     let port = StatePort.new<Tally>(4)
     let r = provide {
         std.tasks.PoolTasks,
-        OsThread.Runtime,
         std.Log.Null,
         CaptureLog(events),
+        OsThread.Runtime,
+        WithThread,
         Counting(port, 3),
     } {
         run_service<Tally>(4, tallies(16), port)
@@ -107,7 +104,7 @@ test "run_service logs immediately from workers with cx fields" {
     let all_valid = std.sync.Shared.with_mutex(events, { mut v =>
         let ok = true
         for e in v {
-            if e.worker >= 4 || e.task >= 16 || e.step == 0 || e.step > 3 {
+            if e.worker >= 4 || e.os_thread == 0 || e.task >= 16 || e.step == 0 || e.step > 3 {
                 ok = false
             }
         }
@@ -130,7 +127,6 @@ test "run_service with std.Log.Null returns final task states" {
     let port = StatePort.new<Tally>(2)
     let r = provide {
         std.tasks.PoolTasks,
-        OsThread.Runtime,
         std.Log.Null,
         Counting(port, 2),
     } {
@@ -149,7 +145,7 @@ test "run_service with std.Log.Null returns final task states" {
 /// Spawns one extra task from the first step of task state 0.
 layer Spawner(port: StatePort<Tally>): TaskStep {
     fn step(cx: Cx) -> Step {
-        StatePort.with<Tally, Step>(port, { mut s =>
+        StatePort.with<Tally, Step>(port, cx, { mut s =>
             if cx.step == 1 && s.start == 0 {
                 StatePort.spawn<Tally>(port, Tally { start: 100, count: 0, seen_steps: 0 })
             }
@@ -163,7 +159,6 @@ test "a step can spawn a new task that owns its own state" {
     let port = StatePort.new<Tally>(2)
     let r = provide {
         std.tasks.PoolTasks,
-        OsThread.Runtime,
         Spawner(port),
     } {
         run_service<Tally>(2, tallies(3), port)
@@ -184,7 +179,6 @@ test "run_service with no tasks returns an empty report" {
     let port = StatePort.new<Tally>(2)
     let r = provide {
         std.tasks.PoolTasks,
-        OsThread.Runtime,
         std.Log.Null,
         Counting(port, 2),
     } {

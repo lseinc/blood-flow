@@ -31,13 +31,13 @@ fn map_double(move f: Flow<u64, Items<u64>>) -> Flow<u64, MapOp<Items<u64>, Doub
     f.map(Double {})
 }
 
-test "lazy map filter take to_list" { provide { std.tasks.PoolTasks, green.OsThread.Runtime } {
+test "lazy map filter take to_list" { provide { std.tasks.PoolTasks } {
     let mapped: Flow<u64, TakeOp<FilterOp<MapOp<Items<u64>, Double, u64, u64>, Even>>> = map_double(flow_of<u64>([1, 2, 3, 4, 5, 6])).filter(Even {}).take(2)
     let xs: Vec<u64> = mapped.to_list()
     assert xs.len() == 2 && xs[0] == 2 && xs[1] == 4
 } }
 
-test "fold and flat_map" { provide { std.tasks.PoolTasks, green.OsThread.Runtime } {
+test "fold and flat_map" { provide { std.tasks.PoolTasks } {
     let sum = flow_of<u64>([1, 2, 3]).fold(0, Sum {})
     assert sum == 6
     let flat: Flow<u64, FlatMapOp<Items<u64>, Pairs, u64, u64>> = flow_of<u64>([1, 2]).flat_map(Pairs {})
@@ -45,7 +45,7 @@ test "fold and flat_map" { provide { std.tasks.PoolTasks, green.OsThread.Runtime
     assert ys.len() == 4 && ys[0] == 1 && ys[1] == 101 && ys[2] == 2 && ys[3] == 102
 } }
 
-test "bounded channel applies backpressure" { provide { std.tasks.PoolTasks, green.OsThread.Runtime } {
+test "bounded channel applies backpressure" { provide { std.tasks.PoolTasks } {
     let items: Vec<u64> = []
     for i in 0..200 { items.push(i) }
     let r = flow_of<u64>(move items).buffer(1).on_workers(2).collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
@@ -54,7 +54,7 @@ test "bounded channel applies backpressure" { provide { std.tasks.PoolTasks, gre
     assert r.full_waits > 0
 } }
 
-test "on_each sees every value" { provide { std.tasks.PoolTasks, green.OsThread.Runtime } {
+test "on_each sees every value" { provide { std.tasks.PoolTasks } {
     let r = flow_of<u64>([1, 2, 3]).on_each(Seen { n: 0 }).collect(ListCollector<u64> { items: std.sync.Channel<u64>.unbounded() })
     let xs = ListCollector.items(move r.collector)
     assert xs.len() == 3 && xs[0] == 1 && xs[2] == 3

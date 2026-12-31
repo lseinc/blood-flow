@@ -15,7 +15,7 @@ Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs
 workspace.blood                 members: pkg/**, examples
 pkg/green/
   package.blood                 package "green" (declares gettid FFI for OsThread.Linux)
-  context.blood                 Cx, OsThread (Linux/Runtime), LinuxTid, Cx.log_*, LineLog
+  context.blood                 Cx, OsThread (Linux/Runtime), LinuxTid, Cx.log_*, WithThread, LineLog
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
   runtime_tests.blood
@@ -71,13 +71,14 @@ immediately from the worker thread running the step through Blood's `std.Log` se
 default `green.LineLog` format:
 
 ```
-2026-12-31T04:48:43.846978382Z | worker 1 | thread 119978 | item 96 value 192
-2026-12-31T04:48:43.84697919Z | worker 2 | thread 119979 | item 97 value 194
-2026-12-31T04:48:43.846981517Z | worker 1 | thread 119978 | item 95 value 190
-2026-12-31T04:48:43.846988957Z | worker 2 | thread 119979 | item 99 value 198
+2026-12-31T06:37:12.822054341Z | worker 0 | thread 125433 | item 0 start
+2026-12-31T06:37:12.822079423Z | worker 2 | thread 125431 | item 2 start
+2026-12-31T06:37:12.822566551Z | worker 1 | thread 125434 | item 93 value 186
+2026-12-31T06:37:12.822568044Z | worker 2 | thread 125431 | item 99 value 198
 ```
 
-A summary at the end shows total steps, migrations across workers, and per-worker thread/step counts.
+A summary at the end shows total steps, migrations across workers, and per-worker step counts.
+Thread ids appear only in the log lines, where they are read at the moment each line is written.
 
 ## Design
 
@@ -97,8 +98,8 @@ Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS thr
 - **Per-task state on the service path.** Each value in `tasks` becomes one green task that owns
   that value. The runtime keeps it in the task's slot and, before each step, lends it to the
   `StatePort<T>` slot of the worker running the step. The step layer holds the same port and
-  reaches the state with `StatePort.with(port, { mut s => ... })`, which finds the calling worker
-  by its runtime thread id. Changes persist across `Yield` steps, and the final states are
+  reaches the state with `StatePort.with(port, cx, { mut s => ... })`, keyed by `cx.worker`.
+  It traps if that worker holds no lent state, so calling it outside a step fails instead of hanging. Changes persist across `Yield` steps, and the final states are
   returned in `ServiceReport.states` in task-id order. `cx.id` is only an opaque tracing id.
   A step can start another task with `StatePort.spawn(port, move state)`.
 - **Why a port instead of `TaskStep<T>`.** Blood 0.0.28 cannot declare a generic service
@@ -123,19 +124,24 @@ Every dispatched step receives a `green.Cx` populated by the runtime on the work
 
 - `cx.id`: task id (`0..count`)
 - `cx.worker`: pool worker index (`0..pool_size`)
-- `cx.os_thread`: real OS thread id from `green.OsThread.current()` (captured once per worker at
-  startup: Linux `gettid` when `green.OsThread.Linux` is provided, or `std.perf.thread_id()`
-  under `green.OsThread.Runtime`)
-- `cx.runtime_thread`: Blood runtime thread id from `std.perf.thread_id()`
 - `cx.step`: 1-based step number for this task
 
 `Cx` provides convenience helpers (`cx.log_info(msg)`, `cx.log_debug(msg)`, `cx.log(level, target, msg)`,
 `cx.log_with(level, target, msg, extra_fields)`) that emit immediately to `std.Log` with
-structured fields `task`, `worker`, `os_thread`, `runtime_thread`, and `step`.
+structured fields `task`, `worker`, and `step`. `Cx` carries no thread id: thread ids are
+never stored, they are read when a log entry is created.
 
-`green.LineLog` is a `std.Log` layer (`needs { std.Log, std.sys.Stdio, std.sys.Clock }`) that
+`green.LineLog` is a `std.Log` layer (`needs { std.Log, OsThread, std.sys.Stdio, std.sys.Clock }`) that
 formats each event on the calling thread as `date-time | worker N | thread TID | message` and
-forwards to the underlying `std.Log` layer.
+forwards it to the underlying `std.Log` layer. It takes the worker index from the event's `worker`
+field and reads the thread id itself with `OsThread.current()` while formatting the line. It also
+adds `.Uint("os_thread", tid)` to the forwarded event.
+
+`green.WithThread` is a small `std.Log` layer (`needs { std.Log, OsThread }`) that does only that:
+it reads `OsThread.current()` on each `emit`, `begin_span`, and `end_span` and appends
+`.Uint("os_thread", tid)` before forwarding. Use it when you do not want `LineLog`'s stdout lines
+but still want sinks such as `log.File` or an otel sink to record the thread id. `OsThread.Linux`
+reads Linux `gettid`; the default `OsThread.Runtime` uses `std.perf.thread_id()`.
 
 #### Swapping logging backends via `provide`
 
@@ -152,15 +158,19 @@ provide {
     green.OsThread.Linux,
     std.Log.Null,
     log.File(log.File.Config { path: "trace.jsonl", min_level: .Info }),
+    green.WithThread,
     ProcessItems(port),
 } {
     green.run_service<Item>(4, move tasks, port)
 }
 ```
 
-  Keep `green.LineLog` before or after `log.File(...)` in the same `provide` block to write both
-  human-readable lines to stdout and structured JSONL (with `worker`, `os_thread`, `task`, `step`
-  fields) to disk.
+  Layers later in the `provide` list wrap the ones before them, so `green.WithThread` sits above
+  `log.File(...)` and the file receives each event with `os_thread` added at emit time.
+  `green.LineLog` adds the same field, so stacking `green.LineLog` above `log.File(...)` writes
+  both the human-readable lines to stdout and structured JSONL (with `worker`, `os_thread`,
+  `task`, `step` fields) to disk. Without `WithThread` or `LineLog`, file records carry
+  `task`, `worker`, and `step` but no thread id.
 
 - **Export to OpenTelemetry (`pkg/otel/http` `otel.http.LogSink`)** — put `std.Log.Null` and
   `http.Client` in an outer `provide`, and wire `otel.http.LogSink` in an inner `provide` (or

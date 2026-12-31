@@ -16,7 +16,7 @@ impl flow.Folder<u64, u64> for Sum {
     fn fold(s: Sum, move acc: u64, move x: u64) -> u64 { acc + x }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } { provide { std.tasks.PoolTasks, green.OsThread.Runtime } {
+pub fn main() -> u8 needs { std.sys.Stdio } { provide { std.tasks.PoolTasks } {
     let mapped: flow.Flow<u64, flow.MapOp<flow.Items<u64>, Double, u64, u64>> = flow.flow_of<u64>([1, 2, 3, 4, 5]).map(Double {})
     let values: Vec<u64> = mapped.filter(Even {}).to_list()
     let out = "doubled, then even: ${std.text.show(values)}\n"

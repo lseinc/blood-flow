@@ -9,9 +9,9 @@
 /// service operations (`fn step<T>` is `not_built_yet`), so `TaskStep.step` cannot take the task
 /// state as a parameter. Instead each task's state lives in its runtime slot and is lent, for the
 /// duration of the step, to the `StatePort<T>` slot of the worker running it. The step layer holds
-/// the same port and reaches its task's state with `StatePort.with(port, { mut s => ... })`, which
-/// finds the calling worker by its runtime thread id. The runtime never inspects the state, and
-/// task code never indexes anything by `cx.id`.
+/// the same port and reaches its task's state with `StatePort.with(port, cx, { mut s => ... })`,
+/// keyed by `cx.worker`. The runtime never inspects the state, and task code never indexes
+/// anything by `cx.id`. No thread id is stored anywhere.
 namespace green
 
 /// Capability-bearing green task interface. Implement via a `layer` with `needs { std.Log }` etc.
@@ -21,7 +21,6 @@ pub shareable service TaskStep {
 }
 
 priv struct PortSlot<T> {
-    pub tid: u64,
     pub state: Option<T>,
 }
 
@@ -55,7 +54,7 @@ priv fn drop_option<T: ?Discard + std.Storable>(move o: Option<T>) {
 pub fn StatePort.new<T: std.Portable + ?Discard>(pool_size: u64) -> StatePort<T> {
     let w = if pool_size == 0 { 1 } else { pool_size }
     let slots: Vec<PortSlot<T>> = std.Vec.new_linear<PortSlot<T>>()
-    for _ in 0..w { slots.push_linear(PortSlot<T> { tid: 0, state: Option<T>.None }) }
+    for _ in 0..w { slots.push_linear(PortSlot<T> { state: Option<T>.None }) }
     StatePort<T> {
         slots: std.sync.Shared.new_mutex(move slots),
         spawned: std.sync.Shared.new_mutex(std.Vec.new_linear<T>()),
@@ -67,17 +66,13 @@ pub fn StatePort.release<T: std.Portable + ?Discard + std.Storable>(move p: Stat
     let StatePort { slots, spawned } = move p
     std.sync.Shared.release_mutex_with(move slots, { move v =>
         std.Vec.drain_with(move v, { move s =>
-            let PortSlot { tid: _, state } = move s
+            let PortSlot { state } = move s
             drop_option(move state)
         })
     })
     std.sync.Shared.release_mutex_with(move spawned, { move v =>
         std.Vec.drain_with(move v, { move x => drop_state(move x) })
     })
-}
-
-priv fn port_bind<T: std.Portable + ?Discard>(p: StatePort<T>, worker: u64, tid: u64) {
-    std.sync.Shared.with_mutex(p.slots, { mut v => v[worker].tid = tid })
 }
 
 priv fn port_put<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, worker: u64, move s: T) {
@@ -91,35 +86,29 @@ priv fn port_take<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>, wo
     std.sync.Shared.with_mutex(p.slots, { mut v => std.Option.take(mut v[worker].state) })
 }
 
-priv fn port_worker_here<T: std.Portable + ?Discard>(p: StatePort<T>) -> Option<u64> {
-    let tid = std.perf.thread_id()
-    std.sync.Shared.with_mutex(p.slots, { mut v =>
-        let found = Option<u64>.None
-        for i in 0..v.len() {
-            if v[i].tid == tid { found = Option.Some(i) }
-        }
-        found
-    })
+priv fn port_len<T: std.Portable + ?Discard>(p: StatePort<T>) -> u64 {
+    std.sync.Shared.with_mutex(p.slots, { mut v => v.len() })
 }
 
-/// Runs `f` on the state of the task whose step is running on the calling worker thread.
-/// Call it only from inside `TaskStep.step`; the state is put back before `with` returns, so
-/// changes persist across `Yield` steps and are returned in `ServiceReport.states`.
-pub fn StatePort.with<T: std.Portable + ?Discard + std.Storable, R: ?Discard>(p: StatePort<T>, f: (mut T) -> R) -> R {
-    let w = port_worker_here(p)
-    match w {
-        .None => StatePort.with<T, R>(p, f),
-        .Some(worker) => {
-            let taken = port_take<T>(p, worker)
-            match move taken {
-                .None => StatePort.with<T, R>(p, f),
-                .Some(s) => {
-                    let st = s
-                    let r = f(mut st)
-                    port_put<T>(p, worker, move st)
-                    r
-                },
-            }
+priv fn trap_no_state() requires false {}
+
+/// Runs `f` on the state of the task running the step described by `cx`, found by `cx.worker`.
+/// Call it only from inside `TaskStep.step`, on the worker that is running that step; the state is
+/// put back before `with` returns, so changes persist across `Yield` steps and are returned in
+/// `ServiceReport.states`. Traps if `cx.worker` is out of range or that worker holds no state.
+pub fn StatePort.with<T: std.Portable + ?Discard + std.Storable, R: ?Discard>(p: StatePort<T>, cx: Cx, f: (mut T) -> R) -> R {
+    if cx.worker >= port_len(p) { trap_no_state() }
+    let taken = port_take<T>(p, cx.worker)
+    match move taken {
+        .None => {
+            trap_no_state()
+            StatePort.with<T, R>(p, cx, f)
+        },
+        .Some(s) => {
+            let st = s
+            let r = f(mut st)
+            port_put<T>(p, cx.worker, move st)
+            r
         },
     }
 }
@@ -138,8 +127,6 @@ priv fn port_drain_spawned<T: std.Portable + ?Discard + std.Storable>(p: StatePo
 @derive(Copy)
 pub struct WorkerStat {
     pub worker: u64,
-    pub os_thread: u64,
-    pub runtime_thread: u64,
     pub steps: u64,
     pub tasks_touched: u64,
     pub tasks_finished: u64,
@@ -165,8 +152,6 @@ priv struct TaskSlot<T> {
 }
 
 priv struct WorkerTrack {
-    pub os_thread: u64,
-    pub runtime_thread: u64,
     pub steps: u64,
     pub touched: Vec<u64>,
     pub finished: u64,
@@ -179,7 +164,7 @@ priv fn new_task_slot<T: ?Discard>(move state: T) -> std.sync.Shared<std.sync.Mu
 /// Runs one cooperative green task per value in `tasks` (task `id` is its position, later spawns
 /// follow) multiplexed onto `pool_size` worker OS threads, dispatching each step through the
 /// active `TaskStep` layer with the task's state lent through `port`.
-pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, move tasks: Vec<T>, port: StatePort<T>) -> ServiceReport<T> needs { std.tasks.Tasks, OsThread, TaskStep } {
+pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, move tasks: Vec<T>, port: StatePort<T>) -> ServiceReport<T> needs { std.tasks.Tasks, TaskStep } {
     let w = if pool_size == 0 { 1 } else { pool_size }
     let count = tasks.len()
     let ready = std.sync.Shared.new(std.sync.Channel<u64>.unbounded())
@@ -194,20 +179,13 @@ pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, mo
 
     let wvec: Vec<std.sync.Shared<std.sync.Mutex<WorkerTrack>>> = std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<WorkerTrack>>>()
     for _ in 0..w {
-        wvec.push_linear(std.sync.Shared.new_mutex(WorkerTrack { os_thread: 0, runtime_thread: 0, steps: 0, touched: [], finished: 0 }))
+        wvec.push_linear(std.sync.Shared.new_mutex(WorkerTrack { steps: 0, touched: [], finished: 0 }))
     }
     let wtracks = std.sync.Shared.new_mutex(move wvec)
 
     scope {
         std.tasks.for_n_unordered(w, w) { worker =>
-            let os_tid = OsThread.current()
-            let rt_tid = std.perf.thread_id()
-            port_bind<T>(port, worker, rt_tid)
             let wslot = std.sync.Shared.with_mutex(wtracks, { mut ws => std.sync.Shared.share(ws[worker]) })
-            std.sync.Shared.with_mutex(wslot, { mut wt =>
-                wt.os_thread = os_tid
-                wt.runtime_thread = rt_tid
-            })
             loop {
                 let got = std.sync.Shared.with(ready, { ch => match try ch.recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<u64>.None } })
                 match got {
@@ -231,8 +209,6 @@ pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, mo
                             let cx = Cx {
                                 id: id,
                                 worker: worker,
-                                os_thread: os_tid,
-                                runtime_thread: rt_tid,
                                 step: step_num,
                             }
                             let lent = std.sync.Shared.with_mutex(tslot, { mut tr => std.Option.take(mut tr.state) })
@@ -305,8 +281,6 @@ pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, mo
             std.sync.Shared.with_mutex(ws[i], { mut wt =>
                 WorkerStat {
                     worker: i,
-                    os_thread: wt.os_thread,
-                    runtime_thread: wt.runtime_thread,
                     steps: wt.steps,
                     tasks_touched: wt.touched.len(),
                     tasks_finished: wt.finished,

@@ -30,7 +30,7 @@ fn write_later(move a: WriterArg) -> u64 needs { std.sys.Clock, std.sys.Net } {
     sent
 }
 
-test "poller wakes a green task parked on a socket" { provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, green.OsThread.Runtime } {
+test "poller wakes a green task parked on a socket" { provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
     let (a, b) = std.sys.Unix.pair_nonblocking()?
     defer std.sys.Net.close_quiet(move a)
     let fd = a.borrow().raw_fd()

@@ -19,7 +19,7 @@ pub struct Item {
 /// `needs { std.Log }` and logs immediately on the worker.
 layer ProcessItems(port: green.StatePort<Item>): green.TaskStep needs { std.Log } {
     fn step(cx: green.Cx) -> green.Step {
-        green.StatePort.with<Item, green.Step>(port, { mut s =>
+        green.StatePort.with<Item, green.Step>(port, cx, { mut s =>
             if cx.step == 1 {
                 cx.log_info("item ${s.item} start")
                 green.Step.Yield
@@ -52,7 +52,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     for s in report.states { sum += s.value }
     let summary = "\nsummary: ${report.tasks} tasks, ${report.steps} steps, ${report.migrated} migrated across ${report.workers_used}/${report.pool_size} workers, sum of values ${sum}\n"
     for w in report.worker_stats {
-        summary = "${summary}  worker ${w.worker}: thread ${w.os_thread} (rt ${w.runtime_thread}), ${w.steps} steps, ${w.tasks_touched} tasks touched, ${w.tasks_finished} tasks finished\n"
+        summary = "${summary}  worker ${w.worker}: ${w.steps} steps, ${w.tasks_touched} tasks touched, ${w.tasks_finished} tasks finished\n"
     }
     green.StatePort.release<Item>(move port)
     match try std.sys.Stdio.write_out(summary) { .Ok(()) => 0, .Err(_) => 1 }
