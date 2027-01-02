@@ -1,7 +1,7 @@
 /// Value-level log sink for fn-pointer Flow operators.
 ///
-/// Stored `fn(...)` values in Blood carry no ambient `needs { std.Log }`, so `on_each_cx`
-/// receives a `LogSink` handle by view and pushes `LogRecord` values (carrying `Cx` fields:
+/// Stored `fn(...)` values in Blood carry no ambient `needs { std.Log }`, so `on_each_ctx`
+/// receives a `LogSink` handle by view and pushes `LogRecord` values (carrying `Ctx` fields:
 /// `task`, `worker`, `step`, plus level and message — never an OS thread id).
 ///
 /// The flow worker loop drains `LogSink` into `std.Log` immediately after each step on the
@@ -18,7 +18,7 @@ pub struct LogRecord {
     pub msg: str,
 }
 
-/// Shareable value-level sink passed by view into `on_each_cx` and `catch_err_cx`.
+/// Shareable value-level sink passed by view into `on_each_ctx` and `catch_err_ctx`.
 pub struct LogSink {
     pub ch: std.sync.Shared<std.sync.Mutex<std.sync.Channel<LogRecord>>>,
 }
@@ -39,28 +39,28 @@ pub fn LogSink.release(move sink: LogSink) {
     })
 }
 
-/// Enqueues a log record carrying `cx`'s `task`, `worker`, and `step` fields.
-pub fn LogSink.log(sink: LogSink, level: std.log.Level, cx: green.Cx, msg: str) {
-    let rec = LogRecord { level: level, task: cx.id, worker: cx.worker, step: cx.step, msg: msg.clone() }
+/// Enqueues a log record carrying `ctx`'s `task`, `worker`, and `step` fields.
+pub fn LogSink.log(sink: LogSink, level: std.log.Level, ctx: green.Ctx, msg: str) {
+    let rec = LogRecord { level: level, task: ctx.id, worker: ctx.worker, step: ctx.step, msg: msg.clone() }
     std.sync.Shared.with_mutex(sink.ch, { mut ch =>
         let _ = ch.try_send(move rec)
     })
 }
 
-pub fn LogSink.info(sink: LogSink, cx: green.Cx, msg: str) {
-    LogSink.log(sink, std.log.Level.Info, cx, msg)
+pub fn LogSink.info(sink: LogSink, ctx: green.Ctx, msg: str) {
+    LogSink.log(sink, std.log.Level.Info, ctx, msg)
 }
 
-pub fn LogSink.debug(sink: LogSink, cx: green.Cx, msg: str) {
-    LogSink.log(sink, std.log.Level.Debug, cx, msg)
+pub fn LogSink.debug(sink: LogSink, ctx: green.Ctx, msg: str) {
+    LogSink.log(sink, std.log.Level.Debug, ctx, msg)
 }
 
-pub fn LogSink.warn(sink: LogSink, cx: green.Cx, msg: str) {
-    LogSink.log(sink, std.log.Level.Warn, cx, msg)
+pub fn LogSink.warn(sink: LogSink, ctx: green.Ctx, msg: str) {
+    LogSink.log(sink, std.log.Level.Warn, ctx, msg)
 }
 
-pub fn LogSink.error(sink: LogSink, cx: green.Cx, msg: str) {
-    LogSink.log(sink, std.log.Level.Error, cx, msg)
+pub fn LogSink.error(sink: LogSink, ctx: green.Ctx, msg: str) {
+    LogSink.log(sink, std.log.Level.Error, ctx, msg)
 }
 
 /// Drains all queued records into `std.Log` on the calling thread.

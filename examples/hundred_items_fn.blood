@@ -1,6 +1,6 @@
 /// 100 items through a cold fn-pointer Flow on 4 worker threads with live per-worker logging.
 ///
-/// Each item is transformed by `map_cx` and logged by `on_each_cx` via `LogSink`. The runtime
+/// Each item is transformed by `map_ctx` and logged by `on_each_ctx` via `LogSink`. The runtime
 /// never logs on its own; records are drained into `std.Log` immediately after each step on the
 /// same worker OS thread under `green.Console` (`date-time | worker N | thread TID | message`).
 namespace examples.hundred_items_fn
@@ -13,8 +13,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         flow.flow_of<u64>(move nums)
             .on_workers(4)
             .buffer(8)
-            .map_cx({ move _cx, move x => x * 2 })
-            .on_each_cx({ cx, v, log => log.info(cx, "item ${v / 2} -> ${v}") })
+            .map_ctx({ move _ctx, move x => x * 2 })
+            .on_each_ctx({ ctx, v, log => log.info(ctx, "item ${v / 2} -> ${v}") })
             .to_list()
     }
 

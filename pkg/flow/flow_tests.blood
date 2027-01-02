@@ -63,12 +63,12 @@ pub struct Tagged {
     pub step: u64,
 }
 
-test "fn map_cx receives live Cx fields (task, worker, step)" { provide { std.tasks.PoolTasks, std.Log.Null } {
+test "fn map_ctx receives live Ctx fields (task, worker, step)" { provide { std.tasks.PoolTasks, std.Log.Null } {
     let items: Vec<u64> = []
     for i in 0..20 { items.push(i) }
     let out: Vec<Tagged> = flow_of<u64>(move items)
         .on_workers(4)
-        .map_cx({ move cx, move x => Tagged { val: x * 2, task: cx.id, worker: cx.worker, step: cx.step } })
+        .map_ctx({ move ctx, move x => Tagged { val: x * 2, task: ctx.id, worker: ctx.worker, step: ctx.step } })
         .to_list()
     assert out.len() == 20
     let ok = true
@@ -149,13 +149,13 @@ layer CaptureFlowLog(out: std.sync.Shared<std.sync.Mutex<Vec<CapturedLog>>>): st
     }
 }
 
-test "on_each_cx drains LogSink into std.Log with Cx fields and drain-time os_thread" {
+test "on_each_ctx drains LogSink into std.Log with Ctx fields and drain-time os_thread" {
     let logs = std.sync.Shared.new_mutex(Vec<CapturedLog>.new())
     let xs = provide { std.tasks.PoolTasks, std.Log.Null, CaptureFlowLog(logs), green.WithThread } {
         flow_of<u64>([1, 2, 3, 4, 5])
             .on_workers(4)
             .map({ move x => x * 10 })
-            .on_each_cx({ cx, v, log => log.info(cx, "seen ${v}") })
+            .on_each_ctx({ ctx, v, log => log.info(ctx, "seen ${v}") })
             .to_list()
     }
     assert xs.len() == 5 && xs[0] == 10 && xs[4] == 50
@@ -172,7 +172,7 @@ test "on_each_cx drains LogSink into std.Log with Cx fields and drain-time os_th
     assert count == 5 && valid
 }
 
-test "runtime never logs on its own when no on_each_cx is attached" {
+test "runtime never logs on its own when no on_each_ctx is attached" {
     let logs = std.sync.Shared.new_mutex(Vec<CapturedLog>.new())
     let xs = provide { std.tasks.PoolTasks, std.Log.Null, CaptureFlowLog(logs), green.WithThread } {
         flow_of<u64>([1, 2, 3]).on_workers(2).map({ move x => x + 1 }).to_list()

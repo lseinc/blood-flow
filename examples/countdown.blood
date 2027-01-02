@@ -15,9 +15,9 @@ pub struct Item { pub i: u64, pub start: u64 }
 pub struct Countdown {}
 
 impl green.ScopeBody<Item> for Countdown {
-    fn call(b: Self, cx: green.Cx, item: Item, log: green.ScopeLog) -> green.DelayStep {
+    fn call(b: Self, ctx: green.Ctx, item: Item, log: green.ScopeLog) -> green.DelayStep {
         let _ = b
-        log.info(cx, "Countdown: ${item.i} after ${elapsed(item.start, log.now_ns)}")
+        log.info(ctx, "Countdown: ${item.i} after ${elapsed(item.start, log.now_ns)}")
         green.DelayStep.Done
     }
 }

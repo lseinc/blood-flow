@@ -9,10 +9,10 @@
 /// is immediately freed to run other ready tasks. A single dedicated timer driver wakes
 /// expired tasks back onto the ready queue — worker OS threads never sleep.
 ///
-/// Silent by default: the runtime never logs on its own. User task bodies receive `Cx` and
+/// Silent by default: the runtime never logs on its own. User task bodies receive `Ctx` and
 /// `ScopeLog`; records queued into `ScopeLog` are drained through `std.Log` live on the
 /// executing worker thread so `LineLog` / `WithThread` reads the OS thread handle
-/// at emit time (never stored in `Cx` or records).
+/// at emit time (never stored in `Ctx` or records).
 namespace green
 
 /// Outcome of one step of a `Scope` green task.
@@ -58,12 +58,12 @@ pub fn ScopeLog.release(move log: ScopeLog) {
     std.sync.Shared.release_mutex_with(move log.ch, { move c => let _ = std.sync.Channel.into_vec(move c) })
 }
 
-/// Queues an info log entry carrying `cx` (`task`, `worker`, `step`).
-pub fn ScopeLog.info(log: ScopeLog, cx: Cx, msg: str) {
+/// Queues an info log entry carrying `ctx` (`task`, `worker`, `step`).
+pub fn ScopeLog.info(log: ScopeLog, ctx: Ctx, msg: str) {
     let rec = ScopeLogRecord {
-        id: cx.id,
-        worker: cx.worker,
-        step: cx.step,
+        id: ctx.id,
+        worker: ctx.worker,
+        step: ctx.step,
         msg: msg.clone(),
     }
     std.sync.Shared.with_mutex(log.ch, { mut c => let _ = c.try_send(move rec) })
@@ -99,7 +99,7 @@ pub fn ScopeLog.drain(log: ScopeLog) needs { std.Log } {
 
 /// Task body trait run for each task in a `Scope<T, B>`.
 pub trait ScopeBody<T> {
-    fn call(b: Self, cx: Cx, state: T, log: ScopeLog) -> DelayStep
+    fn call(b: Self, ctx: Ctx, state: T, log: ScopeLog) -> DelayStep
 }
 
 @derive(Copy)
@@ -250,12 +250,12 @@ pub fn Scope.join<T: std.Portable + std.Storable, B: ScopeBody<T> + std.Shareabl
                             match move lent {
                                 .None => (),
                                 .Some(cur_state) => {
-                                    let cx = Cx { id: id, worker: arm, step: step_num }
+                                    let ctx = Ctx { id: id, worker: arm, step: step_num }
                                     let (outcome, set_delayed) = if !already_delayed && init_delay > 0i64 {
                                         (DelayStep.Delay { ms: init_delay }, true)
                                     } else {
                                         logs.now_ns = std.sys.Clock.now()
-                                        (body.call(cx, cur_state, logs), already_delayed)
+                                        (body.call(ctx, cur_state, logs), already_delayed)
                                     }
                                     ScopeLog.drain(logs)
                                     let finished = match outcome { .Done => true, _ => false }

@@ -18,14 +18,14 @@ pub struct Item {
 /// Step layer. Because `green.TaskStep` is a shareable service, this layer declares
 /// `needs { std.Log }` and logs immediately on the worker.
 layer ProcessItems(port: green.StatePort<Item>): green.TaskStep needs { std.Log } {
-    fn step(cx: green.Cx) -> green.Step {
-        green.StatePort.with<Item, green.Step>(port, cx, { mut s =>
-            if cx.step == 1 {
-                cx.log_info("item ${s.item} start")
+    fn step(ctx: green.Ctx) -> green.Step {
+        green.StatePort.with<Item, green.Step>(port, ctx, { mut s =>
+            if ctx.step == 1 {
+                ctx.log_info("item ${s.item} start")
                 green.Step.Yield
             } else {
                 s.value = s.item * 2
-                cx.log_info("item ${s.item} value ${s.value}")
+                ctx.log_info("item ${s.item} value ${s.value}")
                 green.Step.Done
             }
         })

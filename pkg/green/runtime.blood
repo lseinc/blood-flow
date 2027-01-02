@@ -31,7 +31,7 @@ pub enum Step {
 
 /// A cooperative task. Implement it on a struct whose fields hold the task's state.
 pub trait GreenTask {
-    fn step(mut s: Self, cx: Cx) -> Step;
+    fn step(mut s: Self, ctx: Ctx) -> Step;
 }
 
 /// Per-task slot: the task behind its own lock plus park bookkeeping.
@@ -270,8 +270,8 @@ priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Cor
             let (skip, step_num) = ctl_next_step(w, id)
             if !skip {
                 note_worker(core, worker)
-                let cx = Cx { id: id, worker: worker, step: step_num }
-                let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(cx) } })
+                let ctx = Ctx { id: id, worker: worker, step: step_num }
+                let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(ctx) } })
                 let _ = std.sync.Shared.with(core.steps, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
                 std.sync.Shared.with_mutex(core.order, { mut o => o.push(id) })
                 match outcome {

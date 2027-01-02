@@ -46,9 +46,9 @@ layer CaptureScopeLog(out: std.sync.Shared<std.sync.Mutex<Vec<ScopeCaptured>>>):
 pub struct LogNumBody {}
 
 impl ScopeBody<u64> for LogNumBody {
-    fn call(b: Self, cx: Cx, n: u64, log: ScopeLog) -> DelayStep {
+    fn call(b: Self, ctx: Ctx, n: u64, log: ScopeLog) -> DelayStep {
         let _ = b
-        log.info(cx, "${n}")
+        log.info(ctx, "${n}")
         DelayStep.Done
     }
 }
@@ -57,11 +57,11 @@ impl ScopeBody<u64> for LogNumBody {
 pub struct SilentDelayBody {}
 
 impl ScopeBody<u64> for SilentDelayBody {
-    fn call(b: Self, cx: Cx, n: u64, log: ScopeLog) -> DelayStep {
+    fn call(b: Self, ctx: Ctx, n: u64, log: ScopeLog) -> DelayStep {
         let _ = b
         let _ = n
         let _ = log
-        if cx.step == 1u64 {
+        if ctx.step == 1u64 {
             delay(30i64)
         } else {
             DelayStep.Done
@@ -134,13 +134,13 @@ test "multi-step Scope.launch supports green.delay and silent-by-default runtime
 pub struct TimedBody {}
 
 impl ScopeBody<u64> for TimedBody {
-    fn call(b: Self, cx: Cx, start: u64, log: ScopeLog) -> DelayStep {
+    fn call(b: Self, ctx: Ctx, start: u64, log: ScopeLog) -> DelayStep {
         let _ = b
         let ms = (log.now_ns - start) / 1000000u64
         if ms >= 20u64 {
-            log.info(cx, "Countdown: ${cx.id + 1u64}")
+            log.info(ctx, "Countdown: ${ctx.id + 1u64}")
         } else {
-            log.info(cx, "early")
+            log.info(ctx, "early")
         }
         DelayStep.Done
     }

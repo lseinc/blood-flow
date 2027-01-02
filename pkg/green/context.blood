@@ -2,12 +2,12 @@
 namespace green
 
 /// Reads the OS thread handle of the calling thread at the moment a log entry is created.
-/// Never stored in Cx or in the runtime.
+/// Never stored in Ctx or in the runtime.
 priv fn current_os_thread() -> u64 { std.perf.thread_id() }
 
 /// Scheduler context handed to every task step.
 @derive(Copy)
-pub struct Cx {
+pub struct Ctx {
     /// Id of the running task.
     pub id: u64,
     /// Pool worker index running this step (`0..pool_size`).
@@ -16,39 +16,39 @@ pub struct Cx {
     pub step: u64,
 }
 
-/// Emits a structured `std.Log` event carrying `cx`'s `task`, `worker`, and `step` fields.
-pub fn Cx.log(cx: Cx, level: std.log.Level, target: str, msg: str) needs { std.Log } {
+/// Emits a structured `std.Log` event carrying `ctx`'s `task`, `worker`, and `step` fields.
+pub fn Ctx.log(ctx: Ctx, level: std.log.Level, target: str, msg: str) needs { std.Log } {
     std.Log.log(level, target, msg, [
-        .Uint("task", cx.id),
-        .Uint("worker", cx.worker),
-        .Uint("step", cx.step),
+        .Uint("task", ctx.id),
+        .Uint("worker", ctx.worker),
+        .Uint("step", ctx.step),
     ])
 }
 
-/// Emits a `std.Log` info event carrying `cx`'s structured fields.
-pub fn Cx.log_info(cx: Cx, msg: str) needs { std.Log } {
+/// Emits a `std.Log` info event carrying `ctx`'s structured fields.
+pub fn Ctx.log_info(ctx: Ctx, msg: str) needs { std.Log } {
     std.Log.info(msg, [
-        .Uint("task", cx.id),
-        .Uint("worker", cx.worker),
-        .Uint("step", cx.step),
+        .Uint("task", ctx.id),
+        .Uint("worker", ctx.worker),
+        .Uint("step", ctx.step),
     ])
 }
 
-/// Emits a `std.Log` debug event carrying `cx`'s structured fields.
-pub fn Cx.log_debug(cx: Cx, msg: str) needs { std.Log } {
+/// Emits a `std.Log` debug event carrying `ctx`'s structured fields.
+pub fn Ctx.log_debug(ctx: Ctx, msg: str) needs { std.Log } {
     std.Log.debug(msg, [
-        .Uint("task", cx.id),
-        .Uint("worker", cx.worker),
-        .Uint("step", cx.step),
+        .Uint("task", ctx.id),
+        .Uint("worker", ctx.worker),
+        .Uint("step", ctx.step),
     ])
 }
 
-/// Emits a `std.Log` event carrying `cx`'s fields plus `extra` structured fields.
-pub fn Cx.log_with(cx: Cx, level: std.log.Level, target: str, msg: str, extra: [std.log.Field]) needs { std.Log } {
+/// Emits a `std.Log` event carrying `ctx`'s fields plus `extra` structured fields.
+pub fn Ctx.log_with(ctx: Ctx, level: std.log.Level, target: str, msg: str, extra: [std.log.Field]) needs { std.Log } {
     let fields: Vec<std.log.Field> = [
-        .Uint("task", cx.id),
-        .Uint("worker", cx.worker),
-        .Uint("step", cx.step),
+        .Uint("task", ctx.id),
+        .Uint("worker", ctx.worker),
+        .Uint("step", ctx.step),
     ]
     for f in extra { fields.push(f) }
     std.Log.log(level, target, msg, fields)
