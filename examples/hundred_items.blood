@@ -29,7 +29,7 @@ pub struct Item {
 }
 
 impl green.GreenTask for Item {
-    fn step(mut s: Item, cx: green.Cx) -> green.Step {
+    fn step(mut s: Item, ctx: green.Ctx) -> green.Step {
         let runtime_thread = std.perf.thread_id()
         // A little work on every step, so other workers have time to pick up tasks.
         let acc: u64 = s.index
@@ -42,7 +42,7 @@ impl green.GreenTask for Item {
         let event = StepEvent {
             item: s.index,
             step: s.steps,
-            worker: cx.worker,
+            worker: ctx.worker,
             runtime_thread: runtime_thread,
             value: s.value,
         }

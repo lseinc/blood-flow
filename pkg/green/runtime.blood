@@ -31,7 +31,7 @@ pub enum Step {
 
 /// Scheduler information handed to a running task.
 @derive(Copy)
-pub struct Cx {
+pub struct Ctx {
     /// Id of the running task.
     pub id: u64,
     /// Index of the worker running this step.
@@ -40,7 +40,7 @@ pub struct Cx {
 
 /// A cooperative task. Implement it on a struct whose fields hold the task's state.
 pub trait GreenTask {
-    fn step(mut s: Self, cx: Cx) -> Step;
+    fn step(mut s: Self, ctx: Ctx) -> Step;
 }
 
 /// Per-task slot: the task behind its own lock plus park bookkeeping.
@@ -270,7 +270,7 @@ priv fn run_one<T: GreenTask + std.Portable + ?Discard + std.Storable>(core: Cor
             let skip = ctl_done(w, id)
             if !skip {
                 note_worker(core, worker)
-                let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(Cx { id: id, worker: worker }) } })
+                let outcome = std.sync.Shared.with(slot, { s => s.task.with { mut t => t.step(Ctx { id: id, worker: worker }) } })
                 let _ = std.sync.Shared.with(core.steps, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
                 std.sync.Shared.with_mutex(core.order, { mut o => o.push(id) })
                 match outcome {

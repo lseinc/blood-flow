@@ -71,7 +71,7 @@ end shows how much work each worker did.
 
 Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS threads.
 
-- A task is a struct implementing `trait GreenTask { fn step(mut s: Self, cx: Cx) -> Step }`.
+- A task is a struct implementing `trait GreenTask { fn step(mut s: Self, ctx: Ctx) -> Step }`.
   Its fields are its continuation. Tasks are **stackless state machines**: `step` does a bounded
   amount of work and returns `Step.Yield`, `Step.Park { fd, writable }`, or `Step.Done`.
 - `run_green(pool_size, initial)` starts exactly `pool_size` worker threads with one
