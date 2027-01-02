@@ -15,7 +15,7 @@ Built and tested with **Blood 0.0.28** on Linux x86-64. Blood is pre-alpha; APIs
 workspace.blood                 members: pkg/**, examples
 pkg/green/
   package.blood                 package "green"
-  context.blood                 Cx, Cx.log_*, WithThread, LineLog, Console
+  context.blood                 Ctx, Ctx.log_*, WithThread, LineLog, Console
   runtime.blood                 GreenTask, Step, run_green, spawn, park/wake
   service.blood                 TaskStep service, StatePort, run_service, ServiceReport, WorkerStat
   runtime_tests.blood
@@ -97,10 +97,10 @@ green.StatePort.release<Item>(move port)
   non-entry function without holding its service". So `main` provides the bundle.
 - **`StatePort`** passes each task's own state between the runtime and the step layer. Before a
   step, the runtime takes that task's state out of the task's slot and puts it in the port's slot
-  for the worker running the step; the layer reads and changes it with `StatePort.with(port, cx, ...)`,
+  for the worker running the step; the layer reads and changes it with `StatePort.with(port, ctx, ...)`,
   and after the step the runtime puts it back. The port stays in `main` and is passed to the step
   layer because it is generic over the
-  task state type. `Cx` is not generic, a generic service (`service S<T>`) is
+  task state type. `Ctx` is not generic, a generic service (`service S<T>`) is
   `syntax_error: expected '{', found '<'`, and a generic service operation is
   `not_built_yet: service`, so nothing non-generic can hand the port or the state to the layer.
   The layer also borrows the port while it is provided, so the runtime cannot take and release it
@@ -119,24 +119,24 @@ Thread ids appear only in the log lines, where they are read at the moment each 
 Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS threads.
 
 - **Pure trait tasks (`GreenTask` + `run_green`)**: a task is a struct implementing
-  `trait GreenTask { fn step(mut s: Self, cx: Cx) -> Step }`. Its fields are its continuation.
+  `trait GreenTask { fn step(mut s: Self, ctx: Ctx) -> Step }`. Its fields are its continuation.
   Tasks are **stackless state machines**: `step` does a bounded amount of work and returns
   `Step.Yield`, `Step.Park { fd, writable }`, or `Step.Done`.
 - **Capability-bearing service tasks (`TaskStep` + `run_service`)**: Blood trait impls are
   strictly pure and cannot declare `needs`. To let task code call `std.Log` (or other shareable
   services) directly from the worker thread running the step, `green.TaskStep` is a `shareable
-  service { fn step(cx: Cx) -> Step; }`. User code implements a `layer` with `needs { std.Log }`
+  service { fn step(ctx: Ctx) -> Step; }`. User code implements a `layer` with `needs { std.Log }`
   and runs it with `green.run_service<T>(pool_size, move tasks, port)`.
 - **Per-task state on the service path.** Each value in `tasks` becomes one green task that owns
   that value. The runtime keeps it in the task's slot and, before each step, lends it to the
   `StatePort<T>` slot of the worker running the step. The step layer holds the same port and
-  reaches the state with `StatePort.with(port, cx, { mut s => ... })`, keyed by `cx.worker`.
+  reaches the state with `StatePort.with(port, ctx, { mut s => ... })`, keyed by `ctx.worker`.
   It traps if that worker holds no lent state, so calling it outside a step fails instead of hanging. Changes persist across `Yield` steps, and the final states are
-  returned in `ServiceReport.states` in task-id order. `cx.id` is only an opaque tracing id.
+  returned in `ServiceReport.states` in task-id order. `ctx.id` is only an opaque tracing id.
   A step can start another task with `StatePort.spawn(port, move state)`.
 - **Why a port instead of `TaskStep<T>`.** Blood 0.0.28 cannot declare a generic service
   (`pub shareable service TaskStep<T>` is `syntax_error: expected '{', found '<'`) or a generic
-  service operation (`fn step<T>(mut state: T, cx: Cx)` is `not_built_yet: service`), and a
+  service operation (`fn step<T>(mut state: T, ctx: Ctx)` is `not_built_yet: service`), and a
   service operation takes no type arguments. So `step` cannot receive `mut state: T` directly.
 - Both runners start exactly `pool_size` worker threads with one
   `std.tasks.for_n_unordered(pool_size, pool_size)`. There is no `fork` per task.
@@ -152,15 +152,15 @@ Many lightweight tasks are multiplexed onto a fixed, configurable pool of OS thr
 
 ### Execution context and `std.Log` tracing
 
-Every dispatched step receives a `green.Cx` populated by the runtime on the worker thread:
+Every dispatched step receives a `green.Ctx` populated by the runtime on the worker thread:
 
-- `cx.id`: task id (`0..count`)
-- `cx.worker`: pool worker index (`0..pool_size`)
-- `cx.step`: 1-based step number for this task
+- `ctx.id`: task id (`0..count`)
+- `ctx.worker`: pool worker index (`0..pool_size`)
+- `ctx.step`: 1-based step number for this task
 
-`Cx` provides convenience helpers (`cx.log_info(msg)`, `cx.log_debug(msg)`, `cx.log(level, target, msg)`,
-`cx.log_with(level, target, msg, extra_fields)`) that emit immediately to `std.Log` with
-structured fields `task`, `worker`, and `step`. `Cx` carries no thread id: thread ids are
+`Ctx` provides convenience helpers (`ctx.log_info(msg)`, `ctx.log_debug(msg)`, `ctx.log(level, target, msg)`,
+`ctx.log_with(level, target, msg, extra_fields)`) that emit immediately to `std.Log` with
+structured fields `task`, `worker`, and `step`. `Ctx` carries no thread id: thread ids are
 never stored, they are read when a log entry is created.
 
 `green.LineLog` is a `std.Log` layer (`needs { std.Log, std.sys.Stdio, std.sys.Clock }`) that
@@ -205,7 +205,7 @@ provide {
 
 - **Export to OpenTelemetry (`pkg/otel/http` `otel.http.LogSink`)** — put `std.Log.Null` and
   `http.Client` in an outer `provide`, and wire `otel.http.LogSink` in an inner `provide` (or
-  via `otel.http.with_worker`) so every `cx.log_*` event and any `std.Log.with_span` attributes
+  via `otel.http.with_worker`) so every `ctx.log_*` event and any `std.Log.with_span` attributes
   are exported over OTLP without modifying task steps.
 
 ### Flow

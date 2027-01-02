@@ -8,7 +8,7 @@ pub struct SockParker {
 }
 
 impl green.GreenTask for SockParker {
-    fn step(mut s: SockParker, cx: green.Cx) -> green.Step {
+    fn step(mut s: SockParker, ctx: green.Ctx) -> green.Step {
         if !s.parked {
             s.parked = true
             green.Step.Park { fd: s.fd, writable: false }

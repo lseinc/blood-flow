@@ -9,15 +9,15 @@
 /// service operations (`fn step<T>` is `not_built_yet`), so `TaskStep.step` cannot take the task
 /// state as a parameter. Instead each task's state lives in its runtime slot and is lent, for the
 /// duration of the step, to the `StatePort<T>` slot of the worker running it. The step layer holds
-/// the same port and reaches its task's state with `StatePort.with(port, cx, { mut s => ... })`,
-/// keyed by `cx.worker`. The runtime never inspects the state, and task code never indexes
-/// anything by `cx.id`. No thread id is stored anywhere.
+/// the same port and reaches its task's state with `StatePort.with(port, ctx, { mut s => ... })`,
+/// keyed by `ctx.worker`. The runtime never inspects the state, and task code never indexes
+/// anything by `ctx.id`. No thread id is stored anywhere.
 namespace green
 
 /// Capability-bearing green task interface. Implement via a `layer` with `needs { std.Log }` etc.
 /// The running task's state is reached through the `StatePort<T>` the layer holds.
 pub shareable service TaskStep {
-    fn step(cx: Cx) -> Step;
+    fn step(ctx: Ctx) -> Step;
 }
 
 priv struct PortSlot<T> {
@@ -129,22 +129,22 @@ priv fn port_end<T: std.Portable + ?Discard + std.Storable>(p: StatePort<T>) {
     drop_port_slots(move old)
 }
 
-/// Runs `f` on the state of the task running the step described by `cx`, found by `cx.worker`.
+/// Runs `f` on the state of the task running the step described by `ctx`, found by `ctx.worker`.
 /// Call it only from inside `TaskStep.step`, on the worker that is running that step; the state is
 /// put back before `with` returns, so changes persist across `Yield` steps and are returned in
-/// `ServiceReport.states`. Traps if `cx.worker` is out of range or that worker holds no state.
-pub fn StatePort.with<T: std.Portable + ?Discard + std.Storable, R: ?Discard>(p: StatePort<T>, cx: Cx, f: (mut T) -> R) -> R {
-    if cx.worker >= port_len(p) { trap_no_state() }
-    let taken = port_take<T>(p, cx.worker)
+/// `ServiceReport.states`. Traps if `ctx.worker` is out of range or that worker holds no state.
+pub fn StatePort.with<T: std.Portable + ?Discard + std.Storable, R: ?Discard>(p: StatePort<T>, ctx: Ctx, f: (mut T) -> R) -> R {
+    if ctx.worker >= port_len(p) { trap_no_state() }
+    let taken = port_take<T>(p, ctx.worker)
     match move taken {
         .None => {
             trap_no_state()
-            StatePort.with<T, R>(p, cx, f)
+            StatePort.with<T, R>(p, ctx, f)
         },
         .Some(s) => {
             let st = s
             let r = f(mut st)
-            port_put<T>(p, cx.worker, move st)
+            port_put<T>(p, ctx.worker, move st)
             r
         },
     }
@@ -246,7 +246,7 @@ pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, mo
                             }
                         })
                         if !skip {
-                            let cx = Cx {
+                            let ctx = Ctx {
                                 id: id,
                                 worker: worker,
                                 step: step_num,
@@ -256,7 +256,7 @@ pub fn run_service<T: std.Portable + ?Discard + std.Storable>(pool_size: u64, mo
                                 .None => (),
                                 .Some(s) => port_put<T>(port, worker, move s),
                             }
-                            let outcome = TaskStep.step(cx)
+                            let outcome = TaskStep.step(ctx)
                             let back = port_take<T>(port, worker)
                             std.sync.Shared.with_mutex(tslot, { mut tr =>
                                 let old = std.mem.replace(mut tr.state, move back)

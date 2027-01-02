@@ -15,7 +15,7 @@ pub struct Counter {
 }
 
 impl GreenTask for Counter {
-    fn step(mut s: Counter, cx: Cx) -> Step {
+    fn step(mut s: Counter, ctx: Ctx) -> Step {
         s.count += 1
         let tid = std.perf.thread_id()
         let tag = s.id_tag
@@ -88,7 +88,7 @@ pub struct Parker {
 }
 
 impl GreenTask for Parker {
-    fn step(mut s: Parker, cx: Cx) -> Step {
+    fn step(mut s: Parker, ctx: Ctx) -> Step {
         if !s.parked_once {
             s.parked_once = true
             Step.Park { fd: 7, writable: false }

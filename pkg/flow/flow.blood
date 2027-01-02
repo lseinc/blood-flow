@@ -277,7 +277,7 @@ fn collector_step<T: std.Portable + std.Storable + std.Clone, C: Collector<T> + 
 }
 
 impl<T: std.Portable + std.Storable + std.Clone, S: Source<T> + std.Storable, C: Collector<T> + std.Storable + ?Discard> green.GreenTask for FlowTask<T, S, C> {
-    fn step(mut s: FlowTask<T, S, C>, cx: green.Cx) -> green.Step {
+    fn step(mut s: FlowTask<T, S, C>, ctx: green.Ctx) -> green.Step {
         match move s {
             .Producer { src, link, pending, done } => {
                 let (src2, link2, pending2, done2, step) = producer_step(move src, move link, move pending, mut done)

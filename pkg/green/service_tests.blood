@@ -1,6 +1,6 @@
 namespace green
 
-/// Test log sink that records every logged event's structured Cx fields.
+/// Test log sink that records every logged event's structured Ctx fields.
 @derive(Copy)
 pub struct CapturedEvent {
     pub worker: u64,
@@ -59,12 +59,12 @@ pub struct Tally {
 
 /// Adds 1 to its own `count` on every step and finishes after `steps_per_task` steps.
 layer Counting(port: StatePort<Tally>, steps_per_task: u64): TaskStep needs { std.Log } {
-    fn step(cx: Cx) -> Step {
-        StatePort.with<Tally, Step>(port, cx, { mut s =>
+    fn step(ctx: Ctx) -> Step {
+        StatePort.with<Tally, Step>(port, ctx, { mut s =>
             s.count += 1
-            s.seen_steps = cx.step
-            cx.log_info("task ${cx.id} count ${s.count}")
-            if cx.step >= steps_per_task { Step.Done } else { Step.Yield }
+            s.seen_steps = ctx.step
+            ctx.log_info("task ${ctx.id} count ${s.count}")
+            if ctx.step >= steps_per_task { Step.Done } else { Step.Yield }
         })
     }
 }
@@ -75,7 +75,7 @@ fn tallies(n: u64) -> Vec<Tally> {
     v
 }
 
-test "run_service logs immediately from workers with cx fields" {
+test "run_service logs immediately from workers with ctx fields" {
     let events = std.sync.Shared.new_mutex(Vec<CapturedEvent>.new())
     let port = StatePort.new<Tally>()
     let r = provide {
@@ -143,13 +143,13 @@ test "run_service with std.Log.Null returns final task states" {
 
 /// Spawns one extra task from the first step of task state 0.
 layer Spawner(port: StatePort<Tally>): TaskStep {
-    fn step(cx: Cx) -> Step {
-        StatePort.with<Tally, Step>(port, cx, { mut s =>
-            if cx.step == 1 && s.start == 0 {
+    fn step(ctx: Ctx) -> Step {
+        StatePort.with<Tally, Step>(port, ctx, { mut s =>
+            if ctx.step == 1 && s.start == 0 {
                 StatePort.spawn<Tally>(port, Tally { start: 100, count: 0, seen_steps: 0 })
             }
             s.count += 1
-            if cx.step >= 2 { Step.Done } else { Step.Yield }
+            if ctx.step >= 2 { Step.Done } else { Step.Yield }
         })
     }
 }
